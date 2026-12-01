@@ -129,3 +129,53 @@ site orbs main 493d50 91000508 cb480d08 91000508
 # for a media with no archive, and the game reads the mod's file from rom: with its own size.
 set modfiles XC3_MOD_ARCHIVE 1
 site modfiles main 12577b8 d37df129 d37df129 @call:f20
+
+# Graphics mods (ported from v2.2.0/v2.2.1 .pchtxt, runtime-toggleable via xc3.ini / env vars, zero code caves):
+set lod XC3_MAX_LOD 1
+site lod main f1f138 1e26a422 1e2620c0
+site lod main f1f148 1e26a402 1e2620c0
+site lod main f1f158 1e26a442 1e2620c0
+
+set shadows XC3_BETTER_SHADOWS 1
+site shadows main fc0484 2d5486a0 52a87688 52a86689 1e270100 1e270121
+site shadows main f75728 1e2c1001 1e281001
+
+set no_ca XC3_NO_CA 1
+site no_ca main c4a694 9401904b d503201f
+
+set no_mblur XC3_NO_MOTION_BLUR 1
+site no_mblur main f8b8b0 940001b9 d503201f
+
+set no_dof XC3_NO_DOF 0
+site no_dof main f639e4 f9403275 aa1f03f5
+
+set improved_dof XC3_IMPROVED_DOF 1
+site improved_dof main f6e410 1e2c1009 1e2703e9
+site improved_dof main f6e5a4 1e3e1002 1e3c1002
+
+# draw_dist (XC3_DRAW_DISTANCE, XC3_GRASS_DISTANCE, patches.c): extend prop/foliage, grass, and Euclidean model draw
+# distances via runtime floats on the patch page (+0x80 prop dist_sq scale 1/M^2, +0x84 model dist scale M,
+# +0x88 grass dist scale G, +0x8c dynamic grass tile radius scale min(G, 2.0)), and expand the grass scratch arena
+# (+0xb160: 192 KiB -> 2 MiB) and dynamic grass tile cache (+0x138: 2.75 MiB -> 8 MiB) at main+0xf40680 so higher
+# foliage distances never overflow.
+set draw_dist XC3_DRAW_DIST_PATCH 1
+site draw_dist main f252dc 0e20d420 0e20d420 @page:x9 bd408121 1e210800
+site draw_dist main f25ad0 0e20d420 0e20d420 @page:x9 bd408121 1e210800
+site draw_dist main fb4798 0e20d420 0e20d420 @page:x9 bd408121 1e210800
+site draw_dist main fb48cc 0e20d420 0e20d420 @page:x9 bd408121 1e210800
+site draw_dist main fb4ab8 0e20d420 0e20d420 @page:x9 bd408121 1e210800
+site draw_dist main f066bc bd400d00 bd400d00 @page:x8 bd408901 1e210800
+site draw_dist main f066fc bd400d00 bd400d00 @page:x8 bd408901 1e210800
+site draw_dist main f0c0e8 bd400d00 bd400d00 @page:x8 bd408901 1e210800
+site draw_dist main f0c128 bd400d00 bd400d00 @page:x8 bd408901 1e210800
+site draw_dist main f0c2ac bd40074a bd40074a @page:x8 bd408900 1e20094a
+site draw_dist main f0c6a0 bd40074a bd40074a @page:x8 bd408900 1e20094a
+site draw_dist main f06c0c bd400908 bd400908 @page:x9 bd408d20 1e200908
+site draw_dist main f06d14 bd400908 bd400908 @page:x9 bd408d20 1e200908
+site draw_dist main f9c488 bd401101 bd401101 @page:x8 bd408502 1e220821
+site draw_dist main f9c4d0 bd401101 bd401101 @page:x8 bd408502 1e220821
+site draw_dist main f40684 72a005e1 72a01401
+site draw_dist main f406a8 914b0809 91600809
+site draw_dist main f406b8 914bc808 91680808
+site draw_dist main f406c4 72a005e8 72a01408
+site draw_dist main f40710 52a0058a 52a0100a

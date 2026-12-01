@@ -1,0 +1,54 @@
+// Replacement for XC3's tonemap + 3D LUT grading pass (prog 211, fs 8783a72167213db6) when anti-banding dithering
+// (XC3_DITHER=1) is enabled. Matches prog 211's exact math (hdr / exposure -> clamp -> pow(gamma) -> 16^3 trilinear
+// 3D LUT) and writes both:
+//   1. Unquantized RGBA16F (fp16_out) for FSR 3 / DLSS / DLAA to upscale in full FP16 without 8-bit staircase or
+//      pre-upscale dither noise, and
+//   2. Triangular-PDF Interleaved Gradient Noise dithered RGBA8 (sdr_out) for the game's own target (non-upscaled
+//      rendering or downstream game passes).
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D hdr_in;
+layout(set = 0, binding = 1) uniform sampler3D lut_in;
+layout(set = 0, binding = 2) uniform sampler2D exp_in;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D fp16_out;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D sdr_out;
+
+layout(push_constant) uniform Params {
+    ivec2 size;
+    float gamma;
+    float lut_scale;
+    float lut_bias;
+    uint frame;
+    uint flags;   // bit 0: write fp16_out; bit 1: apply TPDF-IGN dithering to sdr_out
+} pc;
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+float tpdf_ign(vec2 p, uint frame) {
+    vec2 fp = p + 5.588238 * float(frame & 63u);
+    return ign(fp) + ign(fp + vec2(17.0, 31.0)) - 1.0;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+
+    vec3 hdr = texelFetch(hdr_in, p, 0).rgb;
+    float exp_val = texelFetch(exp_in, ivec2(0, 0), 0).r;
+    float inv_exp = (exp_val != 0.0) ? (1.0 / exp_val) : 1.0;
+    vec3 x = clamp(hdr * inv_exp, 0.0, 1.0);
+    vec3 g = mix(vec3(0.0), pow(max(x, vec3(1e-7)), vec3(pc.gamma)), greaterThan(x, vec3(0.0)));
+    vec3 uvw = fma(g, vec3(pc.lut_scale), vec3(pc.lut_bias));
+    if (any(isnan(uvw))) uvw = vec3(pc.lut_bias);
+    vec3 col = textureLod(lut_in, uvw, 0.0).rgb;
+
+    if ((pc.flags & 1u) != 0u)
+        imageStore(fp16_out, p, vec4(col, 1.0));
+
+    float d = ((pc.flags & 2u) != 0u) ? (tpdf_ign(vec2(p), pc.frame) * (1.0 / 255.0)) : 0.0;
+    imageStore(sdr_out, p, vec4(clamp(col + d, 0.0, 1.0), 1.0));
+}

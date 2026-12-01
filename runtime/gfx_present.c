@@ -25,6 +25,7 @@
 #include "nvn_api.h"
 #include "ui/menu.h"
 #include "vk.h"
+#include "vk_ao.h"
 #include "vk_fg.h"
 #include "vk_sl.h"
 #include "platform/platform.h"
@@ -1003,6 +1004,7 @@ void gfx_window_release_vk(void) {
         vk_fsr_release();
         hudless_free();
         vk_tup_release();
+        vk_ao_release();
         vk_fg_release();
         free_capture();
         free_thumbs();

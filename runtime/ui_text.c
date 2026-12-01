@@ -28,8 +28,8 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     SWKBD("Text entry", "Enter a name", "Horse", "OK", "Cancel", "Controller: A = OK, B = Cancel"),
 
     [UI_MENU_TITLE] = "Settings",
-    [UI_MENU_TAB_SCREEN] = "Screen", [UI_MENU_TAB_GAME] = "Game", [UI_MENU_TAB_SOUND] = "Sound",
-    [UI_MENU_TAB_CONTROLS] = "Controls", [UI_MENU_TAB_MENU] = "Menu", [UI_MENU_TAB_ADVANCED] = "Advanced",
+    [UI_MENU_TAB_DISPLAY] = "Display", [UI_MENU_TAB_GRAPHICS] = "Graphics", [UI_MENU_TAB_GAME] = "Game",
+    [UI_MENU_TAB_SOUND] = "Sound", [UI_MENU_TAB_CONTROLS] = "Controls", [UI_MENU_TAB_ADVANCED] = "Advanced",
     [UI_MENU_CONTINUE] = "Continue", [UI_MENU_QUIT] = "Quit game",
     [UI_MENU_ON] = "On", [UI_MENU_OFF] = "Off", [UI_MENU_AUTO] = "Automatic", [UI_MENU_DEFAULT_MARK] = "default",
     [UI_MENU_AFTER_RESTART] = "after restart", [UI_MENU_SET_BY_ENV] = "set by environment variable",
@@ -54,7 +54,6 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_PERF_OFF] = "Off", [UI_MENU_PERF_FPS] = "FPS", [UI_MENU_PERF_FULL] = "Full",
     // printf format of the overlay line in FPS mode: the frame rate
     [UI_PERF_LINE_FPS] = "%.0f fps",
-    [UI_MENU_GRAPHICS] = "Picture",
     [UI_MENU_OUTPUT_RES] = "Game resolution",
     [UI_MENU_OUTPUT_RES_DESC] = "The size the game draws its picture and interface in. Above 1920 x 1080 the game needs "
                                 "more video memory and GPU time.",
@@ -115,6 +114,45 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_DYNAMIC_RES_DESC] = "The game's own: the 3D scene draws smaller while the GPU cannot keep up with the frame "
                                  "rate limit, and whole again when it can. Best with DLSS or FSR 3, which scale it back "
                                  "up.",
+    [UI_MENU_ANISO] = "Anisotropic filtering",
+    [UI_MENU_ANISO_DESC] = "Keeps ground, roads and distant surfaces sharp at oblique angles instead of blurring out a "
+                           "few metres ahead. Applies at once.",
+    [UI_MENU_ANISO_GAME] = "Original",
+    [UI_MENU_GROUP_EFFECTS] = "Effects",
+    [UI_MENU_AO] = "Ambient occlusion",
+    [UI_MENU_AO_DESC] = "Original keeps the game's quarter-resolution TSSAO. Light, Medium and Strong replace it with "
+                        "horizon-based XeGTAO (Light at half render resolution; Medium and Strong at full render "
+                        "resolution). Applies at once.",
+    [UI_MENU_AO_ORIGINAL] = "Original", [UI_MENU_AO_LIGHT] = "Light", [UI_MENU_AO_MEDIUM] = "Medium",
+    [UI_MENU_AO_STRONG] = "Strong",
+    [UI_MENU_DITHER] = "Anti-banding dithering",
+    [UI_MENU_DITHER_DESC] = "Keeps tonemapped colour in 16-bit float through upscaling and applies triangular "
+                            "interleaved gradient noise before 8-bit output to eliminate banding in dark skies and fog. "
+                            "Applies at once.",
+    [UI_MENU_BETTER_SHADOWS] = "Higher-resolution shadows",
+    [UI_MENU_BETTER_SHADOWS_DESC] = "Doubles the resolution of the game's shadow maps for sharper shadow edges. Takes "
+                                    "effect after a restart.",
+    [UI_MENU_CA] = "Chromatic aberration",
+    [UI_MENU_CA_DESC] = "Colour fringing near the edges of the screen. Off removes it for a cleaner picture. Takes "
+                        "effect after a restart.",
+    [UI_MENU_MOTION_BLUR] = "Motion blur",
+    [UI_MENU_MOTION_BLUR_DESC] = "Camera and object motion blur. Takes effect after a restart.",
+    [UI_MENU_DOF] = "Depth of field",
+    [UI_MENU_DOF_DESC] = "Blurs the background behind focused subjects in cutscenes and menus. Takes effect after a "
+                         "restart.",
+    [UI_MENU_IMPROVED_DOF] = "Improved depth of field",
+    [UI_MENU_IMPROVED_DOF_DESC] = "Raises depth-of-field buffer resolution for cleaner edges around characters. Takes "
+                                  "effect after a restart.",
+    [UI_MENU_GROUP_WORLD] = "World detail",
+    [UI_MENU_MAX_LOD] = "Maximum model detail",
+    [UI_MENU_MAX_LOD_DESC] = "Keeps characters and objects at their highest level of detail further away. Takes effect "
+                             "after a restart.",
+    [UI_MENU_DRAW_DISTANCE] = "Draw distance",
+    [UI_MENU_DRAW_DISTANCE_DESC] = "Scales how far away terrain props and models remain visible (1.00x is the console "
+                                   "default). Takes effect after a restart.",
+    [UI_MENU_GRASS_DISTANCE] = "Grass distance",
+    [UI_MENU_GRASS_DISTANCE_DESC] = "Scales how far away grass and ground foliage are drawn (1.00x is the console "
+                                    "default). Takes effect after a restart.",
     [UI_MENU_HDR] = "HDR",
     [UI_MENU_HDR_DESC] = "HDR10 output: the game's picture expanded to your display's range. Needs Windows' HDR on. "
                          "Takes a restart.",
@@ -332,8 +370,8 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     SWKBD("Inserir texto", "Digite um nome", "Cavalo", "OK", "Cancelar", "Controle: A = OK, B = Cancelar"),
 
     [UI_MENU_TITLE] = "Configurações",
-    [UI_MENU_TAB_SCREEN] = "Tela", [UI_MENU_TAB_GAME] = "Jogo", [UI_MENU_TAB_SOUND] = "Som",
-    [UI_MENU_TAB_CONTROLS] = "Controles", [UI_MENU_TAB_MENU] = "Menu", [UI_MENU_TAB_ADVANCED] = "Avançado",
+    [UI_MENU_TAB_DISPLAY] = "Tela", [UI_MENU_TAB_GRAPHICS] = "Gráficos", [UI_MENU_TAB_GAME] = "Jogo",
+    [UI_MENU_TAB_SOUND] = "Som", [UI_MENU_TAB_CONTROLS] = "Controles", [UI_MENU_TAB_ADVANCED] = "Avançado",
     [UI_MENU_CONTINUE] = "Continuar", [UI_MENU_QUIT] = "Sair do jogo",
     [UI_MENU_ON] = "Ligado", [UI_MENU_OFF] = "Desligado", [UI_MENU_AUTO] = "Automático", [UI_MENU_DEFAULT_MARK] = "padrão",
     [UI_MENU_AFTER_RESTART] = "ao reiniciar", [UI_MENU_SET_BY_ENV] = "definido por variável de ambiente",
@@ -359,7 +397,6 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
                                   "renderização. F10 alterna os modos.",
     [UI_MENU_PERF_OFF] = "Desligado", [UI_MENU_PERF_FPS] = "FPS", [UI_MENU_PERF_FULL] = "Completo",
     [UI_PERF_LINE_FPS] = "%.0f fps",
-    [UI_MENU_GRAPHICS] = "Imagem",
     [UI_MENU_OUTPUT_RES] = "Resolução do jogo",
     [UI_MENU_OUTPUT_RES_DESC] = "O tamanho em que o jogo desenha a imagem e a interface. Acima de 1920 x 1080 o jogo "
                                 "precisa de mais memória de vídeo e mais tempo de GPU.",
@@ -421,6 +458,44 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_DYNAMIC_RES_DESC] = "A do próprio jogo: a cena 3D é desenhada menor enquanto a GPU não acompanha o limite "
                                  "de quadros, e volta ao tamanho cheio quando consegue. Melhor com DLSS ou FSR 3, que a "
                                  "ampliam de volta.",
+    [UI_MENU_ANISO] = "Filtragem anisotrópica",
+    [UI_MENU_ANISO_DESC] = "Mantém o chão, estradas e superfícies distantes nítidos em ângulos inclinados em vez de "
+                           "borrar poucos metros à frente. Vale na hora.",
+    [UI_MENU_ANISO_GAME] = "Original",
+    [UI_MENU_GROUP_EFFECTS] = "Efeitos",
+    [UI_MENU_AO] = "Oclusão ambiental",
+    [UI_MENU_AO_DESC] = "Original mantém o TSSAO em um quarto da resolução do jogo. Leve, Médio e Forte substituem por "
+                        "XeGTAO baseado em horizonte (Leve na metade da resolução; Médio e Forte na resolução inteira "
+                        "da cena). Vale na hora.",
+    [UI_MENU_AO_ORIGINAL] = "Original", [UI_MENU_AO_LIGHT] = "Leve", [UI_MENU_AO_MEDIUM] = "Médio",
+    [UI_MENU_AO_STRONG] = "Forte",
+    [UI_MENU_DITHER] = "Pontilhamento antibandas",
+    [UI_MENU_DITHER_DESC] = "Mantém a cor após o tonemap em 16 bits durante o upscale e aplica ruído gradiente "
+                            "triangular antes da saída de 8 bits para eliminar faixas em céus escuros e neblina. Vale "
+                            "na hora.",
+    [UI_MENU_BETTER_SHADOWS] = "Sombras em maior resolução",
+    [UI_MENU_BETTER_SHADOWS_DESC] = "Dobra a resolução dos mapas de sombra do jogo para bordas mais nítidas. Vale ao "
+                                    "reiniciar.",
+    [UI_MENU_CA] = "Aberração cromática",
+    [UI_MENU_CA_DESC] = "Bordas coloridas perto dos cantos da tela. Desligado remove o efeito para uma imagem mais limpa. "
+                        "Vale ao reiniciar.",
+    [UI_MENU_MOTION_BLUR] = "Desfoque de movimento",
+    [UI_MENU_MOTION_BLUR_DESC] = "Desfoque de movimento da câmera e de objetos. Vale ao reiniciar.",
+    [UI_MENU_DOF] = "Profundidade de campo",
+    [UI_MENU_DOF_DESC] = "Desfoca o fundo atrás de objetos em foco nas cenas e menus. Vale ao reiniciar.",
+    [UI_MENU_IMPROVED_DOF] = "Profundidade de campo melhorada",
+    [UI_MENU_IMPROVED_DOF_DESC] = "Aumenta a resolução da profundidade de campo para bordas mais limpas ao redor dos "
+                                  "personagens. Vale ao reiniciar.",
+    [UI_MENU_GROUP_WORLD] = "Detalhes do mundo",
+    [UI_MENU_MAX_LOD] = "Detalhe máximo dos modelos",
+    [UI_MENU_MAX_LOD_DESC] = "Mantém personagens e objetos no maior nível de detalhe a distâncias maiores. Vale ao "
+                             "reiniciar.",
+    [UI_MENU_DRAW_DISTANCE] = "Distância de renderização",
+    [UI_MENU_DRAW_DISTANCE_DESC] = "Ajusta até que distância objetos e modelos continuam visíveis (1.00x é o padrão do "
+                                   "console). Vale ao reiniciar.",
+    [UI_MENU_GRASS_DISTANCE] = "Distância da grama",
+    [UI_MENU_GRASS_DISTANCE_DESC] = "Ajusta até que distância a grama e a vegetação do chão são desenhadas (1.00x é o "
+                                    "padrão do console). Vale ao reiniciar.",
     [UI_MENU_HDR] = "HDR",
     [UI_MENU_HDR_DESC] = "Saída HDR10: a imagem do jogo expandida para a faixa da sua tela. Precisa do HDR do Windows "
                          "ligado. Vale ao reiniciar.",
@@ -660,8 +735,8 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     SWKBD("Ввод текста", "Введите имя", "Лошадь", "ОК", "Отмена", "Контроллер: A — ОК, B — отмена"),
 
     [UI_MENU_TITLE] = "Настройки",
-    [UI_MENU_TAB_SCREEN] = "Экран", [UI_MENU_TAB_GAME] = "Игра", [UI_MENU_TAB_SOUND] = "Звук",
-    [UI_MENU_TAB_CONTROLS] = "Управление", [UI_MENU_TAB_MENU] = "Меню", [UI_MENU_TAB_ADVANCED] = "Дополнительно",
+    [UI_MENU_TAB_DISPLAY] = "Экран", [UI_MENU_TAB_GRAPHICS] = "Графика", [UI_MENU_TAB_GAME] = "Игра",
+    [UI_MENU_TAB_SOUND] = "Звук", [UI_MENU_TAB_CONTROLS] = "Управление", [UI_MENU_TAB_ADVANCED] = "Дополнительно",
     [UI_MENU_CONTINUE] = "Продолжить", [UI_MENU_QUIT] = "Выйти из игры",
     [UI_MENU_ON] = "Вкл.", [UI_MENU_OFF] = "Выкл.", [UI_MENU_AUTO] = "Автоматически",
     [UI_MENU_DEFAULT_MARK] = "по умолчанию",
@@ -688,7 +763,6 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
                                   "режимы.",
     [UI_MENU_PERF_OFF] = "Выкл.", [UI_MENU_PERF_FPS] = "FPS", [UI_MENU_PERF_FULL] = "Полный",
     [UI_PERF_LINE_FPS] = "%.0f к/с",
-    [UI_MENU_GRAPHICS] = "Изображение",
     [UI_MENU_OUTPUT_RES] = "Разрешение игры",
     [UI_MENU_OUTPUT_RES_DESC] = "Размер, в котором игра рисует картинку и интерфейс. Выше 1920 × 1080 игре нужно больше "
                                 "видеопамяти и времени GPU.",
@@ -748,6 +822,44 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_DYNAMIC_RES_DESC] = "Собственное разрешение игры: 3D-сцена рисуется меньше, пока GPU не успевает за "
                                  "ограничением частоты кадров, и снова целиком, когда успевает. Лучше всего с DLSS или "
                                  "FSR 3, которые возвращают её к полному размеру.",
+    [UI_MENU_ANISO] = "Анизотропная фильтрация",
+    [UI_MENU_ANISO_DESC] = "Сохраняет чёткость земли, дорог и дальних поверхностей под острыми углами вместо размытия "
+                           "в нескольких метрах впереди. Применяется сразу.",
+    [UI_MENU_ANISO_GAME] = "Как в игре",
+    [UI_MENU_GROUP_EFFECTS] = "Эффекты",
+    [UI_MENU_AO] = "Затенение окружения",
+    [UI_MENU_AO_DESC] = "«Как в игре» оставляет собственный TSSAO в четверть разрешения. Слабое, среднее и сильное "
+                        "заменяют его на XeGTAO (слабое — в половине разрешения сцены; среднее и сильное — в полном "
+                        "разрешении сцены). Применяется сразу.",
+    [UI_MENU_AO_ORIGINAL] = "Как в игре", [UI_MENU_AO_LIGHT] = "Слабое", [UI_MENU_AO_MEDIUM] = "Среднее",
+    [UI_MENU_AO_STRONG] = "Сильное",
+    [UI_MENU_DITHER] = "Дизеринг (устранение бандинга)",
+    [UI_MENU_DITHER_DESC] = "Сохраняет цвет после тонемаппинга в 16-битном формате при апскейлинге и добавляет "
+                            "треугольный градиентный шум перед выводом в 8 бит, убирая полосы на тёмном небе и в тумане. "
+                            "Применяется сразу.",
+    [UI_MENU_BETTER_SHADOWS] = "Тени высокого разрешения",
+    [UI_MENU_BETTER_SHADOWS_DESC] = "Удваивает разрешение карт теней игры для более чётких краёв. Применяется после "
+                                    "перезапуска.",
+    [UI_MENU_CA] = "Хроматическая аберрация",
+    [UI_MENU_CA_DESC] = "Цветовые ореолы у краёв экрана. Выключение делает изображение чище. Применяется после "
+                        "перезапуска.",
+    [UI_MENU_MOTION_BLUR] = "Размытие в движении",
+    [UI_MENU_MOTION_BLUR_DESC] = "Размытие движения камеры и объектов. Применяется после перезапуска.",
+    [UI_MENU_DOF] = "Глубина резкости",
+    [UI_MENU_DOF_DESC] = "Размывает фон за объектами в фокусе в роликах и меню. Применяется после перезапуска.",
+    [UI_MENU_IMPROVED_DOF] = "Улучшенная глубина резкости",
+    [UI_MENU_IMPROVED_DOF_DESC] = "Повышает разрешение буфера глубины резкости для более аккуратных краёв вокруг "
+                                  "персонажей. Применяется после перезапуска.",
+    [UI_MENU_GROUP_WORLD] = "Детализация мира",
+    [UI_MENU_MAX_LOD] = "Максимальная детализация моделей",
+    [UI_MENU_MAX_LOD_DESC] = "Сохраняет максимальный уровень детализации персонажей и объектов на большем расстоянии. "
+                             "Применяется после перезапуска.",
+    [UI_MENU_DRAW_DISTANCE] = "Дальность прорисовки",
+    [UI_MENU_DRAW_DISTANCE_DESC] = "Множитель дальности отображения объектов и моделей (1.00x — как на консоли). "
+                                   "Применяется после перезапуска.",
+    [UI_MENU_GRASS_DISTANCE] = "Дальность травы",
+    [UI_MENU_GRASS_DISTANCE_DESC] = "Множитель дальности прорисовки травы и растительности (1.00x — как на консоли). "
+                                    "Применяется после перезапуска.",
     [UI_MENU_HDR] = "HDR",
     [UI_MENU_HDR_DESC] = "Вывод HDR10: картинка игры расширяется до диапазона вашего дисплея. Нужен включённый HDR "
                          "в Windows. Требует перезапуска.",

@@ -1,0 +1,53 @@
+#version 450
+// XeGTAO pass 1 (runtime/vk_ao.c): linearize scene depth into mip 0 (R32F, positive view-space metres) and
+// build mips 1..3 via depth-aware weighted downsampling (closest-biased so thin foreground objects do not
+// blend with far background).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D src_tex;         // hardware d32fs8 (mip 0) or previous R32F mip (mip > 0)
+layout(binding = 1, r32f) uniform writeonly image2D dst_img;
+
+layout(push_constant) uniform P {
+    vec4 proj;   // a, b (OpenGL clip depth column: z = b / (d*2 - 1 + a)), proj_x, proj_y
+    ivec2 dst_size;
+    ivec2 src_size;
+    int pass_idx;   // 0: linearize hardware depth; >0: downsample previous R32F mip
+    float far_clip;
+    float pad0, pad1;
+} pc;
+
+float linearize(float d) {
+    float z = pc.proj.y / (d * 2.0 - 1.0 + pc.proj.x);
+    return (z > 0.0 && z < pc.far_clip) ? z : pc.far_clip;
+}
+
+// Weighted average of 4 depth taps favouring values close to the minimum depth (XeGTAO prefilter heuristic).
+float depth_mip_filter(float d0, float d1, float d2, float d3) {
+    float dmin = min(min(d0, d1), min(d2, d3));
+    if (dmin >= pc.far_clip * 0.99) return pc.far_clip;
+    float inv_range = 1.0 / max(dmin * 0.15, 0.05);
+    float w0 = clamp(1.0 - (d0 - dmin) * inv_range, 0.05, 1.0);
+    float w1 = clamp(1.0 - (d1 - dmin) * inv_range, 0.05, 1.0);
+    float w2 = clamp(1.0 - (d2 - dmin) * inv_range, 0.05, 1.0);
+    float w3 = clamp(1.0 - (d3 - dmin) * inv_range, 0.05, 1.0);
+    return (d0 * w0 + d1 * w1 + d2 * w2 + d3 * w3) / (w0 + w1 + w2 + w3);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.dst_size.x || p.y >= pc.dst_size.y) return;
+
+    if (pc.pass_idx == 0) {
+        float d = texelFetch(src_tex, p, 0).r;
+        imageStore(dst_img, p, vec4(linearize(d), 0.0, 0.0, 0.0));
+        return;
+    }
+
+    ivec2 s = p * 2;
+    ivec2 hi = pc.src_size - ivec2(1);
+    float d0 = texelFetch(src_tex, min(s + ivec2(0, 0), hi), 0).r;
+    float d1 = texelFetch(src_tex, min(s + ivec2(1, 0), hi), 0).r;
+    float d2 = texelFetch(src_tex, min(s + ivec2(0, 1), hi), 0).r;
+    float d3 = texelFetch(src_tex, min(s + ivec2(1, 1), hi), 0).r;
+    imageStore(dst_img, p, vec4(depth_mip_filter(d0, d1, d2, d3), 0.0, 0.0, 0.0));
+}

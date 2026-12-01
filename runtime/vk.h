@@ -116,6 +116,7 @@ typedef struct {
 } VkTupImage;
 typedef struct {
     VkTupImage color, depth, motion;   // render size, GENERAL: tonemapped colour, depth-stencil, packed motion vectors
+    VkTupImage reactive;               // optional render-size R8_UNORM particle/transparency reactive mask (0 = none)
     VkTupImage out;                    // output size, GENERAL: where the game's reconstruction writes
     int own_out;                       // 1: the result stays in an image of ours of out's size (vk_tup_result)
     VkTupImage game_out;               // own_out: the reconstruction's target at its own size, GENERAL; the result is
@@ -124,10 +125,36 @@ typedef struct {
     float near_z, fov_y;               // 0: defaults
     uint32_t rw, rh;                   // the part of color, depth and motion the scene drew (the game's dynamic
                                        // resolution draws less than the targets hold); 0: all of it
+    int hdr;                           // 1: linear HDR input (cutscenes before DoF/bloom/tonemap); leaves result in out_fp16
 } VkTupFrame;
+typedef struct {
+    VkTupImage hdr_in, depth, motion;                 // render-size GENERAL inputs (raw HDR, D32FS8 depth, RGB10A2 motion)
+    VkTupImage t0_hist, t1_meta, t2_mag, t3_hdr;      // render-size GENERAL outputs of cutscene HDR TAA
+    float c5[3];                                      // fp_c4[5].xyz linear-depth packing constants
+} VkTupTaaBypass;
+typedef struct {
+    VkTupImage meta_in, bokeh_in, near_in;            // packed linear depth (RGBA8), half-res bokeh (RGBA16F), near CoC (R16F)
+    float focus_far, inv_range, dof_strength, power;  // fp_c3[1].xyzw
+    float dx, dy;                                     // fp_c3[3].xy
+    float c1[3];                                      // fp_c1[0].xyz compiler constants
+    float uv1_sb[4];                                  // vp_c3[0].xyzw: uv1 = uv0 * xy + zw
+} VkTupCutDof;
+typedef struct {
+    VkTupImage hdr_in, lut_in, exp_in;                // render-size HDR (R11G11B10F), 16^3 3D LUT (RGBA8), 1x1 exposure (R16F)
+    VkTupImage out;                                   // render-size RGBA8 target (t0 of prog 211)
+    float gamma, lut_scale, lut_bias;                 // fp_c3[2].x, fp_c3[3].z, fp_c3[3].w
+} VkTupTonemap;
 int vk_tup_mode(void);                           // XC3_UPSCALER as a VK_TUP_* mode
+int vk_tup_dither_on(void);                      // XC3_DITHER (anti-banding dithering, live)
 int vk_tup_role(const GfxShader *fs);            // VK_TUP_FIRST..LAST for the game's reconstruction draws
 int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f);   // outside a pass; 0 = nothing recorded
+int vk_tup_taa_bypass(VkCommandBuffer cb, const VkTupTaaBypass *b);   // outside a pass; 0 = nothing recorded
+int vk_tup_cut_dof(VkCommandBuffer cb, const VkTupCutDof *d);         // outside a pass; blends DoF onto out_fp16
+int vk_tup_cut_bloom(VkCommandBuffer cb, const VkTupImage *bloom_in, float scale);   // outside a pass; adds bloom onto out_fp16
+int vk_tup_cut_tonemap(VkCommandBuffer cb, const VkTupTonemap *m);    // outside a pass; tonemaps out_fp16 -> T.out
+int vk_tup_cut_present(VkCommandBuffer cb, const VkTupImage *dst);    // outside a pass; copies T.out -> dst + hudless
+int vk_tup_tonemap(VkCommandBuffer cb, const VkTupTonemap *m);        // outside a pass; 0 = nothing recorded
+void vk_tup_frame_end(void);                     // clears per-frame FP16 tonemap cache and advances dither phase
 int vk_tup_result(VkTupImage *o);                // the image vk_tup_record wrote for own_out
 // Frame id's picture before the interface (RGBA8, GENERAL, w x h: the game resolution) while frame generation or HDR
 // runs.
@@ -363,6 +390,8 @@ VkSampler vk_sampler_by_id_locked(int id);
 // for an empty slot.
 VkSampler vk_sampler_point_by_id_locked(int id);
 uint32_t vk_texture_slots_gen(void);
+void vk_sampler_aniso(float level);              // 0 = game's own; >= 2 overrides mipmapped linear samplers (live)
+void vk_aniso_sync(void);                        // polls XC3_ANISO on cfg_version change
 // What vk_texture_by_id(id) returns can change only when this does: the slot is registered again, or a texture entry at
 // its storage address is created, dropped, released or taken back into use. Unlocked; read it before the lookup it
 // guards (a lookup may create an entry). 0 when the slot was never registered: nothing is kept under 0.

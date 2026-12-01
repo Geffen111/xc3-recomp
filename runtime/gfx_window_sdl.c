@@ -160,6 +160,10 @@ static void handle(const SDL_Event *e) {
             cfg_save();
             note_applied();
         }
+        if (e->key.scancode == SDL_SCANCODE_F9 && !e->key.repeat) {
+            extern void vk_dump_trigger(void);
+            vk_dump_trigger();
+        }
         break;
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_RESIZED:

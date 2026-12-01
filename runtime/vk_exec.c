@@ -26,6 +26,7 @@
 #include "platform/platform.h"
 #include "tex.h"
 #include "vk.h"
+#include "vk_ao.h"
 #include "vk_exec.h"
 
 #define WEAK __attribute__((weak))
@@ -738,6 +739,7 @@ void vk_exec_pass_begin(VkExec *ex) {
     vk_exec_frame.passes++;
     ex->recorded++;
     ex->in_pass = 1;
+    vk_ao_pass(ex);
 }
 
 void vk_exec_pass_end(VkExec *ex) {

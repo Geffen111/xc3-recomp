@@ -304,7 +304,7 @@ extern "C" void menu_vk_release(void) {
 // XC3_MENU_TEST_SET=<frame>:<key>=<value>[,<key>=<value>...][;<frame>:...]: cfg_set of each key (XC3_ prefix
 // optional) at that presented frame; changes live settings with no input, menu open or not. xc3.ini is written only by
 // the pseudo-key SAVE=1 (cfg_save, as a row change does; a failed write shows the menu's save note).
-enum { TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_MENU, TAB_ADVANCED, TAB_COUNT };
+enum { TAB_DISPLAY, TAB_GRAPHICS, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_ADVANCED, TAB_COUNT };
 enum { TEST_PAGE_FRAMES = 30, TEST_SETS = 16 };
 struct TestSet { uint64_t frame; char key[64], value[64]; };
 static struct {
@@ -484,6 +484,12 @@ static void row_dlss_preset(void) {
     opt_choice_list("XC3_DLSS_PRESET", UI_MENU_DLSS_PRESET, vals, names, 5, UI_MENU_DLSS_PRESET_DESC);
 }
 
+static void row_aniso(void) {
+    static const char *const vals[] = {"game", "2", "4", "8", "16"};
+    const char *names[] = {menu_text(UI_MENU_ANISO_GAME), "2x", "4x", "8x", "16x"};
+    opt_choice_list("XC3_ANISO", UI_MENU_ANISO, vals, names, 5, UI_MENU_ANISO_DESC);
+}
+
 static void row_gpu(void) {
     const char *vals[MAX_GPUS + 1], *names[MAX_GPUS + 1];
     char idx[MAX_GPUS][4];
@@ -579,18 +585,25 @@ static const char *upscaler_note(void) {
 }
 
 // ---- the tabs
-static void tab_screen(float scale) {
-    opt_begin("##screen", scale);
+static void tab_display(float scale) {
+    opt_begin("##display", scale);
     opt_toggle("XC3_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
     row_window_size();
+    row_output_res();
     opt_toggle("XC3_VRR", UI_MENU_VRR, UI_MENU_VRR_DESC);
     static const UiTextId present[] = {UI_MENU_PRESENT_MAILBOX, UI_MENU_PRESENT_VSYNC, UI_MENU_PRESENT_IMMEDIATE};
     opt_choice("XC3_VK_PRESENT", UI_MENU_PRESENT, present, 3, UI_MENU_PRESENT_DESC, present_note());
     row_gpu();
+    static const UiTextId fit[] = {UI_MENU_PICTURE_FIT_KEEP, UI_MENU_PICTURE_FIT_STRETCH};
+    opt_choice("XC3_PICTURE_FIT", UI_MENU_PICTURE_FIT, fit, 2, UI_MENU_PICTURE_FIT_DESC);
     static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
     opt_choice("XC3_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
-    opt_group(UI_MENU_GRAPHICS);
-    row_output_res();
+    row_hdr();
+    opt_end();
+}
+
+static void tab_graphics(float scale) {
+    opt_begin("##graphics", scale);
     row_render_scale();
     static const UiTextId dyn[] = {UI_MENU_OFF, UI_MENU_ON};
     opt_choice("XC3_DYNAMIC_RES", UI_MENU_DYNAMIC_RES, dyn, 2, UI_MENU_DYNAMIC_RES_DESC);
@@ -604,13 +617,26 @@ static void tab_screen(float scale) {
         static const char *const mn[] = {"2x", "3x", "4x", "5x", "6x"};
         opt_choice_list("XC3_FRAME_GEN_MULTI", UI_MENU_FRAME_GEN_MULTI, mv, mn, 5, UI_MENU_FRAME_GEN_MULTI_DESC);
     }
-    static const UiTextId fit[] = {UI_MENU_PICTURE_FIT_KEEP, UI_MENU_PICTURE_FIT_STRETCH};
-    opt_choice("XC3_PICTURE_FIT", UI_MENU_PICTURE_FIT, fit, 2, UI_MENU_PICTURE_FIT_DESC);
     opt_slider("XC3_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
     row_dlss_preset();
     static const UiTextId reflex[] = {UI_MENU_OFF, UI_MENU_ON, UI_MENU_REFLEX_BOOST};
     opt_choice("XC3_REFLEX", UI_MENU_REFLEX, reflex, 3, UI_MENU_REFLEX_DESC);
-    row_hdr();
+    row_aniso();
+
+    opt_group(UI_MENU_GROUP_EFFECTS);
+    static const UiTextId ao[] = {UI_MENU_AO_ORIGINAL, UI_MENU_AO_LIGHT, UI_MENU_AO_MEDIUM, UI_MENU_AO_STRONG};
+    opt_choice("XC3_AO", UI_MENU_AO, ao, 4, UI_MENU_AO_DESC);
+    opt_toggle("XC3_DITHER", UI_MENU_DITHER, UI_MENU_DITHER_DESC);
+    opt_toggle("XC3_BETTER_SHADOWS", UI_MENU_BETTER_SHADOWS, UI_MENU_BETTER_SHADOWS_DESC);
+    opt_toggle("XC3_NO_CA", UI_MENU_CA, UI_MENU_CA_DESC, true);
+    opt_toggle("XC3_NO_MOTION_BLUR", UI_MENU_MOTION_BLUR, UI_MENU_MOTION_BLUR_DESC, true);
+    opt_toggle("XC3_NO_DOF", UI_MENU_DOF, UI_MENU_DOF_DESC, true);
+    if (!cfg_bool("XC3_NO_DOF")) opt_toggle("XC3_IMPROVED_DOF", UI_MENU_IMPROVED_DOF, UI_MENU_IMPROVED_DOF_DESC);
+
+    opt_group(UI_MENU_GROUP_WORLD);
+    opt_toggle("XC3_MAX_LOD", UI_MENU_MAX_LOD, UI_MENU_MAX_LOD_DESC);
+    opt_slider("XC3_DRAW_DISTANCE", UI_MENU_DRAW_DISTANCE, 0.5f, 4.0f, UI_MENU_DRAW_DISTANCE_DESC, 0.25f, "%.2fx");
+    opt_slider("XC3_GRASS_DISTANCE", UI_MENU_GRASS_DISTANCE, 0.5f, 2.5f, UI_MENU_GRASS_DISTANCE_DESC, 0.25f, "%.2fx");
     opt_end();
 }
 
@@ -621,6 +647,9 @@ static void tab_game(float scale) {
     static const UiTextId cut[] = {UI_MENU_CUTSCENE_30, UI_MENU_CUTSCENE_MIXED, UI_MENU_CUTSCENE_LIMIT};
     opt_choice("XC3_CUTSCENE_30", UI_MENU_CUTSCENE_FPS, cut, 3, UI_MENU_CUTSCENE_FPS_DESC);
     row_game_lang();
+    static const UiTextId mlangs[] = {UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_RU,
+                                      UI_MENU_LANGNAME_PT_BR};
+    opt_choice("XC3_MENU_LANG", UI_MENU_MENU_LANG, mlangs, 4, UI_MENU_MENU_LANG_DESC);
     static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
     opt_choice("XC3_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
     opt_toggle("XC3_MOD_ARCHIVE", UI_MENU_MOD_ARCHIVE, UI_MENU_MOD_ARCHIVE_DESC);
@@ -660,14 +689,6 @@ static void tab_controls(float scale) {
     binds_after_page();
 }
 
-static void tab_menu(float scale) {
-    opt_begin("##menu", scale);
-    static const UiTextId langs[] = {UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_RU,
-                                     UI_MENU_LANGNAME_PT_BR};
-    opt_choice("XC3_MENU_LANG", UI_MENU_MENU_LANG, langs, 4, UI_MENU_MENU_LANG_DESC);
-    opt_end();
-}
-
 // ---- Advanced: the testing and troubleshooting keys, the bug report helpers and the reset of every setting
 static bool g_modal;   // the reset confirmation is open: B and Esc close it, not the menu; L / R stay on the page
 
@@ -703,9 +724,9 @@ static bool validation_layer_present(void) {
 
 // Every setting the menu shows back to its default (the environment's keys stay), written to xc3.ini.
 static void reset_all(void) {
-    const char *keys[128];
+    const char *keys[256];
     int n = 0;
-    for (const CfgMeta *m; n < 128 && (m = cfg_meta_at(n)); n++) keys[n] = m->key;
+    for (const CfgMeta *m; n < 256 && (m = cfg_meta_at(n)); n++) keys[n] = m->key;
     int done = cfg_reset(keys, n);
     opt_save_soon();
     rt_log("menu: reset %d settings to their defaults", done);
@@ -825,8 +846,8 @@ static void tab_advanced(float scale) {
     }
 }
 
-static const UiTextId kTabNames[TAB_COUNT] = {UI_MENU_TAB_SCREEN, UI_MENU_TAB_GAME, UI_MENU_TAB_SOUND,
-                                              UI_MENU_TAB_CONTROLS, UI_MENU_TAB_MENU, UI_MENU_TAB_ADVANCED};
+static const UiTextId kTabNames[TAB_COUNT] = {UI_MENU_TAB_DISPLAY, UI_MENU_TAB_GRAPHICS, UI_MENU_TAB_GAME,
+                                              UI_MENU_TAB_SOUND, UI_MENU_TAB_CONTROLS, UI_MENU_TAB_ADVANCED};
 static int g_tab;               // the tab shown
 static int g_tab_request = -1;  // select this tab at the next layout; -1 none
 static int g_focus_page = -1;   // this tab's first row takes the cursor once it is shown; -1 none
@@ -874,11 +895,11 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
             // buttons and the tabs (up from "Continue" went to the tabs, down from the tabs to "Continue")
             opt_reserve_bottom(bottom);
             switch (k) {
-            case TAB_SCREEN: tab_screen(scale); break;
+            case TAB_DISPLAY: tab_display(scale); break;
+            case TAB_GRAPHICS: tab_graphics(scale); break;
             case TAB_GAME: tab_game(scale); break;
             case TAB_SOUND: tab_sound(scale); break;
             case TAB_CONTROLS: tab_controls(scale); break;
-            case TAB_MENU: tab_menu(scale); break;
             case TAB_ADVANCED: tab_advanced(scale); break;
             }
             ImGui::EndTabItem();

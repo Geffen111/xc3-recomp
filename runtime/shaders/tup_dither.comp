@@ -1,0 +1,36 @@
+// Output-resolution quantization pass for FSR 3 / DLSS / DLAA (runtime/vk_tup.c): converts the upscaler's RGBA16F
+// output to RGBA8_UNORM with zero-mean triangular-PDF Interleaved Gradient Noise dithering (+/- 1 LSB) at full display
+// resolution when XC3_DITHER=1, or a straight conversion when XC3_DITHER=0.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D color_in;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D color_out;
+
+layout(push_constant) uniform Params {
+    ivec2 size;
+    uint frame;
+    uint enable;
+} pc;
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+float tpdf_ign(vec2 p, uint frame) {
+    vec2 fp = p + 5.588238 * float(frame & 63u);
+    return ign(fp) + ign(fp + vec2(17.0, 31.0)) - 1.0;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+
+    vec3 c = texelFetch(color_in, p, 0).rgb;
+    if (pc.enable != 0u) {
+        float d = tpdf_ign(vec2(p), pc.frame) * (1.0 / 255.0);
+        c = clamp(c + d, 0.0, 1.0);
+    }
+    imageStore(color_out, p, vec4(c, 1.0));
+}

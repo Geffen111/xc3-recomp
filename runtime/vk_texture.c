@@ -1612,11 +1612,52 @@ void vk_sampler_register(int id, const samp_par *s) {
     unlock();
 }
 
+// Forced anisotropic filtering (XC3_ANISO = game | 2 | 4 | 8 | 16, live): mipmapped, linearly minified samplers take
+// this max anisotropy in place of the game's. Compare samplers (shadow maps), min/max reduction samplers, and point
+// samplers keep the game's value. 0 leaves every sampler as the game made it.
+static float aniso_force;
+
+static int aniso_applies(const samp_par *p) {
+    int tiled = (p->ws == NVN_WRAP_MODE_REPEAT || p->ws == NVN_WRAP_MODE_MIRRORED_REPEAT) &&
+                (p->wt == NVN_WRAP_MODE_REPEAT || p->wt == NVN_WRAP_MODE_MIRRORED_REPEAT);
+    return tiled && !p->cmp_mode && !p->reduction && p->magf == NVN_MAG_FILTER_LINEAR &&
+           (p->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST || p->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR);
+}
+
+void vk_sampler_aniso(float level) {
+    lock();
+    if (level != aniso_force) {
+        aniso_force = level;
+        for (int i = 0; i < nsslots; i++) sslots[i].s = sslots[i].sp = VK_NULL_HANDLE;
+        samp_gen++;
+    }
+    unlock();
+}
+
+void vk_aniso_sync(void) {
+    static unsigned seen;
+    static int inited;
+    unsigned v = cfg_version();
+    if (inited && v == seen) return;
+    inited = 1, seen = v;
+    const char *s = cfg_value("XC3_ANISO");
+    int lvl = s && strcmp(s, "game") ? atoi(s) : 0;
+    if (lvl != 2 && lvl != 4 && lvl != 8 && lvl != 16) lvl = 0;
+    vk_sampler_aniso((float)lvl);
+    static int last_logged = -1;
+    if (lvl != last_logged) {
+        last_logged = lvl;
+        if (lvl) rt_log("vk: anisotropic filtering: %dx", lvl);
+        else if (s && *s) rt_log("vk: anisotropic filtering: game default");
+    }
+}
+
 // Caller holds the lock.
 static VkSampler sampler_for(VkCtx *c, const samp_par *s) {
     samp_par k;
     memset(&k, 0, sizeof k);
     k = *s;
+    if (aniso_force >= 2 && aniso_applies(&k)) k.aniso = aniso_force;
     VkSampler v = (VkSampler)nvn_hm_get(&samplers, &k);
     if (!v) {
         v = make_sampler(c, &k);

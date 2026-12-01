@@ -52,6 +52,22 @@ void rt_patches_init(void) {
                               rt_patch_on[i] ? "on" : "off");
         if (n >= sizeof list) n = sizeof list - 1;
     }
+    int dd_set = rt_patch_set("draw_dist");
+    if (dd_set >= 0) {
+        const char *ds = cfg_get("XC3_DRAW_DISTANCE"), *gs = cfg_get("XC3_GRASS_DISTANCE");
+        float d = ds && *ds ? strtof(ds, NULL) : 1.0f;
+        float g = gs && *gs ? strtof(gs, NULL) : d;
+        if (!(d >= 0.5f)) d = 0.5f;
+        if (d > 4.0f) d = 4.0f;
+        if (!(g >= 0.5f)) g = 0.5f;
+        if (g > 2.5f) g = 2.5f;
+        float dg = g > 2.0f ? 2.0f : g;
+        float vals[4] = {1.0f / (d * d), d, g, dg};
+        memcpy((uint8_t *)page + 0x80, vals, sizeof vals);
+        if (d == 1.0f && g == 1.0f) rt_patch_on[dd_set] = 0;
+        rt_log("patches: draw_dist %s (props/models %.2fx, grass %.2fx, dynamic grass %.2fx)",
+               rt_patch_on[dd_set] ? "on" : "off", d, g, dg);
+    }
     rt_log("patches: %s (page %#llx)", list, RT_PATCH_PAGE);
 #endif
 }

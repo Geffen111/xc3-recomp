@@ -45,7 +45,7 @@ PFN_vkVoidFunction vk_sl_instance_proc(VkInstance inst, const char *name);
 // Generation too.
 int vk_sl_evaluate(VkCommandBuffer cb, uint64_t id, const VkSlImage *color, const VkSlImage *depth,
                    const VkSlImage *motion, const VkSlImage *out, const float jitter[2], float near_z, float fov_y,
-                   int reset, int dlaa);
+                   int reset, int dlaa, int hdr);
 // DLSS Frame Generation's inputs of frame id when DLSS does not upscale it (the same images as vk_sl_evaluate's).
 int vk_sl_fg_inputs(VkCommandBuffer cb, uint64_t id, const VkSlImage *depth, const VkSlImage *motion,
                     const float jitter[2], float near_z, float fov_y, int reset);

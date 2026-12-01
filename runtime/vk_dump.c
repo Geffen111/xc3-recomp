@@ -50,6 +50,8 @@
 
 int vk_dump_armed;
 static uint64_t dump_frame, log_from;   // log_from: XC3_DUMP_LOG, first frame logged to passes.txt without images
+static int burst_mode, burst_n;         // XC3_DUMP=burst[:N]: F9 captures N frames (stats + final RGBA8 PNGs)
+static uint64_t copied_frame;
 static char dir[400];
 static FILE *passes_f, *images_f;
 static int seq, finished, copied;      // copied: passes and dispatches of the dump frame whose images were copied
@@ -189,6 +191,7 @@ typedef struct {
     uint64_t bytes;
     const Fmt *f;
     uint32_t w, h, d;   // d: 3D slices, laid side by side in the PNG
+    int write_png;
     char name[160];
 } Job;
 
@@ -233,6 +236,7 @@ static void write_images(const Job *j) {
         if (rb) fwrite(j->map, 1, j->bytes, rb), fclose(rb);
     }
     float mn[4] = {INFINITY, INFINITY, INFINITY, INFINITY}, mx[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    double sum[4] = {0, 0, 0, 0};
     uint64_t nans = 0;
     for (uint32_t z = 0; z < j->d; z++)
         for (uint32_t y = 0; y < j->h; y++)
@@ -243,38 +247,44 @@ static void write_images(const Job *j) {
                     if (isnan(o[c])) { nans++, o[c] = 0; continue; }
                     if (o[c] < mn[c]) mn[c] = o[c];
                     if (o[c] > mx[c]) mx[c] = o[c];
+                    sum[c] += o[c];
                 }
             }
-    int mode = mode_of(j->f), grey = j->f->nc == 1;
-    float scale = 1, lo = mn[0], range = mx[0] - mn[0];
-    if (mode == M_INT) {
-        float m = 1;
-        for (int c = 0; c < j->f->nc && c < 3; c++) m = fmaxf(m, fmaxf(fabsf(mx[c]), fabsf(mn[c])));
-        scale = 1.f / m;
-    }
-    for (int pass = 0; pass < (mode == M_FLOAT ? 2 : 1); pass++) {
-        for (uint64_t i = 0; i < n; i++) {
-            const float *o = px + 4 * i;
-            for (int c = 0; c < 3; c++) {
-                float x = o[grey ? 0 : c];
-                if (mode == M_SNORM) x = x * .5f + .5f;
-                else if (mode == M_INT) x *= scale;
-                else if (mode == M_DEPTH) x = range > 0 ? (x - lo) / range : 0;
-                else if (mode == M_FLOAT && pass) x = x > 0 ? x / (1 + x) : 0;
-                out[4 * i + c] = u8(x);
-            }
-            out[4 * i + 3] = 255;
+    if (j->write_png) {
+        int mode = mode_of(j->f), grey = j->f->nc == 1;
+        float scale = 1, lo = mn[0], range = mx[0] - mn[0];
+        if (mode == M_INT) {
+            float m = 1;
+            for (int c = 0; c < j->f->nc && c < 3; c++) m = fmaxf(m, fmaxf(fabsf(mx[c]), fabsf(mn[c])));
+            scale = 1.f / m;
         }
-        char path[600];
-        snprintf(path, sizeof path, "%s/%s%s.png", dir, j->name, pass ? "_tm" : "");
-        rt_write_png(path, out, pw, ph);
+        for (int pass = 0; pass < (mode == M_FLOAT ? 2 : 1); pass++) {
+            for (uint64_t i = 0; i < n; i++) {
+                const float *o = px + 4 * i;
+                for (int c = 0; c < 3; c++) {
+                    float x = o[grey ? 0 : c];
+                    if (mode == M_SNORM) x = x * .5f + .5f;
+                    else if (mode == M_INT) x *= scale;
+                    else if (mode == M_DEPTH) x = range > 0 ? (x - lo) / range : 0;
+                    else if (mode == M_FLOAT && pass) x = x > 0 ? x / (1 + x) : 0;
+                    out[4 * i + c] = u8(x);
+                }
+                out[4 * i + 3] = 255;
+            }
+            char path[600];
+            snprintf(path, sizeof path, "%s/%s%s.png", dir, j->name, pass ? "_tm" : "");
+            rt_write_png(path, out, pw, ph);
+        }
     }
-    uint64_t all = distinct(j, 0, j->h), top = distinct(j, 0, j->h / 4 ? j->h / 4 : 1);
+    uint64_t all = j->write_png ? distinct(j, 0, j->h) : 0;
+    uint64_t top = j->write_png ? distinct(j, 0, j->h / 4 ? j->h / 4 : 1) : 0;
+    double inv_n = n ? 1.0 / (double)n : 0.0;
     plat_mutex_lock(&img_lock);
     if (images_f) {
-        fprintf(images_f, "%s %ux%ux%u min %g %g %g %g max %g %g %g %g distinct %llu top-quarter %llu nan %llu\n", j->name,
-                j->w, j->h, j->d, mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3], (unsigned long long)all,
-                (unsigned long long)top, (unsigned long long)nans);
+        fprintf(images_f, "%s %ux%ux%u min %g %g %g %g max %g %g %g %g mean %.5g %.5g %.5g %.5g distinct %llu top-quarter %llu nan %llu\n",
+                j->name, j->w, j->h, j->d, mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3],
+                sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n, sum[3] * inv_n,
+                (unsigned long long)all, (unsigned long long)top, (unsigned long long)nans);
         fflush(images_f);
     }
     plat_mutex_unlock(&img_lock);
@@ -302,12 +312,13 @@ static const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAs
                                const char *name) {
     const Fmt *f = fmt_of(vf);
     if (!f) return "format not decoded";
-    if (__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1 != dump_frame && (uint64_t)w * h * d > 65536)
+    if (!burst_mode && __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1 != dump_frame && (uint64_t)w * h * d > 65536)
         return "logged frame, large image";
     if (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
     else if (aspect != VK_IMAGE_ASPECT_COLOR_BIT && aspect != VK_IMAGE_ASPECT_STENCIL_BIT) return "aspect not decoded";
+    int write_png = !burst_mode || (vf == VK_FORMAT_R8G8B8A8_UNORM && w >= 1200 && d == 1);
     uint64_t bytes = (uint64_t)w * h * d * f->bytes;
-    uint64_t est = ((uint64_t)h * (1 + 4ull * w * d) + 128) * (mode_of(f) == M_FLOAT ? 2 : 1);
+    uint64_t est = write_png ? ((uint64_t)h * (1 + 4ull * w * d) + 128) * (mode_of(f) == M_FLOAT ? 2 : 1) : 0;
     if (only_w && (w != only_w || h != only_h)) return "not the XC3_DUMP_ONLY size";
     if ((uint64_t)png_bytes + est > PNG_CAP) return "PNG cap reached";
     if ((uint64_t)inflight + bytes > INFLIGHT_CAP) return "too many copies in flight";
@@ -322,7 +333,7 @@ static const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAs
         free(j);
         return "host buffer allocation failed";
     }
-    j->map = info.pMappedData, j->bytes = bytes, j->f = f, j->w = w, j->h = h, j->d = d;
+    j->map = info.pMappedData, j->bytes = bytes, j->f = f, j->w = w, j->h = h, j->d = d, j->write_png = write_png;
     snprintf(j->name, sizeof j->name, "%s", name);
     VkMemoryBarrier2 pre = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                             .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -457,6 +468,7 @@ static void buf_snap(VkExec *ex, int pass) {
 
 static int active(void) {
     uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+    if (burst_mode) return !finished && log_from && f >= log_from && f <= dump_frame;
     return !finished && (f == dump_frame || (log_from && f >= log_from && f < dump_frame));
 }
 static uint64_t frame_now(void) { return __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1; }
@@ -510,7 +522,7 @@ static VkImage luts_done[MAX_LUTS];
 static int nluts_done;
 
 static void queue_lut(const VkTexImage *t, int id) {
-    if (frame_now() != dump_frame) return;
+    if (burst_mode || frame_now() != dump_frame) return;
     for (int i = 0; i < nluts_done; i++)
         if (luts_done[i] == t->image) return;
     if (nluts_done == MAX_LUTS) return;
@@ -759,9 +771,14 @@ static uint64_t targets_sig(const VkExec *ex) {
 }
 
 // Sets pass_skip for the pass or dispatch being logged and counts it when it copies.
-static void pass_decide(int same_targets) {
-    if (frame_now() != dump_frame) copied = 0;
-    pass_skip = copied >= MAX_PASSES ? "pass cap" : same_targets ? "same targets as the previous pass" : NULL;
+static void pass_decide(int same_targets, int skip_burst) {
+    uint64_t f = frame_now();
+    if (burst_mode) {
+        if (f != copied_frame) copied = 0, copied_frame = f;
+    } else if (f != dump_frame) {
+        copied = 0;
+    }
+    pass_skip = skip_burst ? "burst skip" : copied >= MAX_PASSES ? "pass cap" : same_targets ? "same targets as the previous pass" : NULL;
     if (!pass_skip) copied++;
 }
 
@@ -770,7 +787,8 @@ void vk_dump_pass_end(VkExec *ex) {
     if (!active()) goto out;
     int n = seq++;
     uint64_t sig = targets_sig(ex);
-    pass_decide(skip_runs && sig == last_targets);
+    int skip_burst = burst_mode && (ex->pass_ncolor >= 5 || pass_draws > 20 || !ex->pass_ncolor);
+    pass_decide(skip_runs && sig == last_targets, skip_burst);
     last_targets = sig;
     fprintf(passes_f, "pass %04d: render pass, draws %d, area %ux%u layers %u, fence %llu, frame %llu\n", n, pass_draws,
             ex->pass_w, ex->pass_h, ex->pass_layers, (unsigned long long)ex->fence, (unsigned long long)frame_now());
@@ -807,7 +825,7 @@ void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPip
     plat_mutex_lock(&rec_lock);
     if (!active()) goto out;
     int n = seq++;
-    pass_decide(0);
+    pass_decide(0, 0);
     last_targets = 0;
     Str b = {0};
     describe_bindings(&b, ex, info);
@@ -905,7 +923,13 @@ static void make_dirs(char *path) { plat_file_mkdir_p(path); }
 void vk_dump_init(void) {
     const char *e = cfg_get("XC3_DUMP");
     if (e && !strcmp(e, "tour")) dump_frame = UINT64_MAX;   // armed by vk_dump_tour_shot
-    else if (!e || !*e || !(dump_frame = strtoull(e, NULL, 10))) return;
+    else if (e && (!strcmp(e, "burst") || !strncmp(e, "burst:", 6))) {
+        burst_mode = 1;
+        burst_n = e[5] == ':' ? atoi(e + 6) : 60;
+        if (burst_n < 2) burst_n = 2;
+        if (burst_n > 300) burst_n = 300;
+        dump_frame = UINT64_MAX;
+    } else if (!e || !*e || !(dump_frame = strtoull(e, NULL, 10))) return;
     const char *lf = cfg_get("XC3_DUMP_LOG");
     if (lf && *lf) log_from = strtoull(lf, NULL, 10);
     const char *sr = cfg_get("XC3_DUMP_SKIP_RUNS");
@@ -943,7 +967,21 @@ void vk_dump_init(void) {
         if (bd_size && !(bufs_f = fopen(path, "w"))) bd_size = 0;
     }
     vk_dump_armed = 1;
-    rt_log("vk_dump: frame %llu goes to %s", (unsigned long long)dump_frame, dir);
+    if (burst_mode) rt_log("vk_dump: burst mode ready (%d frames -> %s; press F9 to capture)", burst_n, dir);
+    else rt_log("vk_dump: frame %llu goes to %s", (unsigned long long)dump_frame, dir);
+}
+
+void vk_dump_trigger(void) {
+    if (!burst_mode) return;
+    plat_mutex_lock(&rec_lock);
+    if (!finished && !log_from) {
+        uint64_t f = frame_now() + 1;
+        log_from = f;
+        dump_frame = f + (uint64_t)burst_n - 1;
+        rt_log("vk_dump: F9 triggered — capturing frames %llu..%llu into %s",
+               (unsigned long long)log_from, (unsigned long long)dump_frame, dir);
+    }
+    plat_mutex_unlock(&rec_lock);
 }
 
 // XC3_DUMP=tour: tour.c calls this where it requests its capture, so the dump takes the frame two frames later, at the

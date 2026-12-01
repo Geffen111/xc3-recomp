@@ -116,7 +116,7 @@ struct {
     uint32_t n_inst_exts, n_dev_exts;
     uint32_t gfx_queues, compute_queues;   // the extra queues the features ask for
     uint32_t last_mode, last_w, last_h;
-    int last_preset;
+    int last_preset, last_hdr;
     // frame generation, by frame id
     volatile uint64_t tagged[RING];        // id + 1 when the frame's depth and motion were tagged
     volatile uint64_t constants[RING];     // id + 1 when the frame's camera constants were set
@@ -522,7 +522,7 @@ extern "C" PFN_vkVoidFunction vk_sl_instance_proc(VkInstance inst, const char *n
 
 extern "C" int vk_sl_evaluate(VkCommandBuffer cb, uint64_t id, const VkSlImage *color, const VkSlImage *depth,
                               const VkSlImage *motion, const VkSlImage *out, const float jitter[2], float near_z,
-                              float fov_y, int reset, int dlaa) {
+                              float fov_y, int reset, int dlaa, int hdr) {
     if (!S.dlss) return 0;
     sl::FrameToken *ft = token(id);
     if (!ft) return 0;
@@ -547,20 +547,21 @@ extern "C" int vk_sl_evaluate(VkCommandBuffer cb, uint64_t id, const VkSlImage *
              : share > 0.42f         ? sl::DLSSMode::eMaxPerformance
                                      : sl::DLSSMode::eUltraPerformance;
     o.outputWidth = out->w, o.outputHeight = out->h;
-    o.colorBuffersHDR = sl::Boolean::eFalse;   // tonemapped, gamma-encoded colour
-    o.useAutoExposure = sl::Boolean::eFalse;
+    o.colorBuffersHDR = hdr ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    o.useAutoExposure = hdr ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     int preset = dlss_preset();
     sl::DLSSPreset pr = (sl::DLSSPreset)preset;   // 0 is eDefault: NVIDIA's model per mode
     o.dlaaPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = o.ultraPerformancePreset =
         o.ultraQualityPreset = pr;
-    if ((uint32_t)o.mode != S.last_mode || out->w != S.last_w || out->h != S.last_h || preset != S.last_preset) {
+    if ((uint32_t)o.mode != S.last_mode || out->w != S.last_w || out->h != S.last_h || preset != S.last_preset ||
+        hdr != S.last_hdr) {
         sl::Result r = S.dlss_set_options(vp, o);
         if (r != sl::Result::eOk) {
             static int logged;
             if (!logged++) rt_log("vk: DLSS: options refused (%s)", result_name(r));
             return 0;
         }
-        S.last_mode = (uint32_t)o.mode, S.last_w = out->w, S.last_h = out->h, S.last_preset = preset;
+        S.last_mode = (uint32_t)o.mode, S.last_w = out->w, S.last_h = out->h, S.last_preset = preset, S.last_hdr = hdr;
         static const char *const names[] = {"off", "performance", "balanced", "quality", "ultra performance",
                                             "ultra quality", "DLAA"};
         uint32_t m = (uint32_t)o.mode;
@@ -778,9 +779,9 @@ extern "C" PFN_vkVoidFunction vk_sl_proc(VkDevice dev, const char *name) { (void
 extern "C" PFN_vkVoidFunction vk_sl_instance_proc(VkInstance inst, const char *name) { (void)inst, (void)name; return NULL; }
 extern "C" int vk_sl_evaluate(VkCommandBuffer cb, uint64_t id, const VkSlImage *color, const VkSlImage *depth,
                               const VkSlImage *motion, const VkSlImage *out, const float jitter[2], float near_z,
-                              float fov_y, int reset, int dlaa) {
+                              float fov_y, int reset, int dlaa, int hdr) {
     (void)cb, (void)id, (void)color, (void)depth, (void)motion, (void)out, (void)jitter, (void)near_z, (void)fov_y,
-        (void)reset, (void)dlaa;
+        (void)reset, (void)dlaa, (void)hdr;
     return 0;
 }
 extern "C" int vk_sl_fg_inputs(VkCommandBuffer cb, uint64_t id, const VkSlImage *depth, const VkSlImage *motion,

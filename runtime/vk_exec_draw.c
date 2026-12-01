@@ -26,6 +26,7 @@
 #include "nvn_api.h"
 #include "nvn_hmap.h"
 #include "vk.h"
+#include "vk_ao.h"
 #include "vk_exec.h"
 #include "platform/platform.h"
 
@@ -1208,7 +1209,11 @@ static struct {
 static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage, int separate, VkDescriptorImageInfo *out) {
     int td_on = td_mode();
     VkImage image;
-    if (!h || storage || !td_on) return tex_info_full(ex, r, h, storage, separate, out, &image);
+    if (!h || storage || !td_on) {
+        tex_info_full(ex, r, h, storage, separate, out, &image);
+        if (!storage && vk_ao_swap_image && image == vk_ao_swap_image) vk_ao_swap(out);
+        return;
+    }
     uint32_t gen = vk_texture_slots_gen(), ep = vk_texture_epoch(), sg = vk_sampler_gen();   // before any lookup
     typeof(TD[0]) *m = &TD[(h * 0x9E3779B97F4A7C15ull ^ (uint64_t)r->type << 7 ^ (uint64_t)separate) >> 51];
     if (m->valid && m->h == h && m->type == r->type && m->separate == separate && m->sgen == sg &&
@@ -1227,12 +1232,14 @@ static void tex_info(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage,
                 rt_fatal("vk_exec: texture descriptor memo of handle %#llx type %#x differs from a lookup",
                          (unsigned long long)h, r->type);
         }
+        if (vk_ao_swap_image && m->image == vk_ao_swap_image) vk_ao_swap(out);
         return;
     }
     uint64_t tok = token_of(h);   // before the lookup
     tex_info_full(ex, r, h, storage, separate, out, &image);
     *m = (typeof(*m)){.h = h, .tok = tok, .gen = gen, .epoch = ep, .sgen = sg, .type = r->type,
                       .separate = (uint8_t)separate, .valid = 1, .image = image, .out = *out};
+    if (vk_ao_swap_image && image == vk_ao_swap_image) vk_ao_swap(out);
 }
 
 static void tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage, int separate,
@@ -1489,6 +1496,7 @@ static int bind_sig(const VkExec *ex, const VkPipeInfo *info) {
     PUT((uint64_t)vk_texture_slots_gen() << 32 | vk_texture_epoch());
     PUT((uint64_t)vk_sampler_gen() << 32 | (uint32_t)ex->nfbl);
     PUT(vk_mem_gen() + vk_usnap_gen());   // both only grow
+    PUT((uintptr_t)vk_ao_swap_image);
     for (int i = 0; i < ex->nfbl && i < 9; i++) PUT((uintptr_t)ex->fbl_img[i]);
     if (l->sup) {
         float in[3];
@@ -2120,7 +2128,21 @@ static struct {
     // (XC3 ping-pongs its scene depth target each frame, so this is preferred over last_depth_tex on cut dispatches).
     VkTupImage frame_depth;
     uint32_t last_rw, last_rh;
+    // Per-frame G-buffer camera projection (for cutscene jitter, vertical FOV, and near plane)
+    int has_cam;
+    float cam_p02, cam_p12, cam_p11, cam_p22, cam_p23;
+    // Cutscene linear-HDR FSR/DLSS (prog 248/252) -> 1080p DoF (prog 198) -> Bloom (prog 408) -> Tonemap (prog 211)
+    // -> final composite (prog 257/261)
+    int cut_armed;
+    int cut_hdr_ready;        // 1: upscaler wrote output-res linear HDR into T.out_fp16 this frame
+    int cut_out_ready;        // 1: 1080p tonemap wrote final SDR (with optional dither) into T.out this frame
+    VkImage cut_hdr_img;      // t3 (R11G11B10F) post-TAA HDR feeding Exposure / DoF / Bloom / Tonemap
+    VkImage cut_sdr_img;      // post-tonemap RGBA8 scene-size target feeding the final composite
+    uint32_t cut_w, cut_h;    // scene-size target dimensions (for SDR chain tracking)
+    int last_path;            // 0 = none, 1 = gameplay 2x2 TUP, 2 = cutscene TAA (reset on switch)
 } TU;
+
+static int tup_presented(VkImage img, uint32_t w, uint32_t h, VkFormat fmt);
 
 static int tup_image_handle(uint64_t h, VkTupImage *o) {
     if (!h) return 0;
@@ -2135,6 +2157,22 @@ static int tup_image_handle(uint64_t h, VkTupImage *o) {
 
 static int tup_image(const VkExec *ex, int slot, VkTupImage *o) {
     return tup_image_handle(ex->tex[NVN_STAGE_FS][slot], o);
+}
+
+static int tup_image_3d(const VkExec *ex, int slot, VkTupImage *o, uint32_t *depth_out) {
+    uint64_t h = ex->tex[NVN_STAGE_FS][slot];
+    if (!h) return 0;
+    view_t v;
+    int hv;
+    vk_texture_lock();
+    const VkTexImage *img = vk_texture_by_id_locked((int)(h & 0xfffff), &v, &hv);
+    int ok = img && img->type == VK_IMAGE_TYPE_3D;
+    if (ok) {
+        *o = (VkTupImage){img->image, img->format, img->aspect, img->width, img->height};
+        if (depth_out) *depth_out = img->depth;
+    }
+    vk_texture_unlock();
+    return ok;
 }
 
 static void tup_recon_note(VkImage img, uint32_t w, uint32_t h) {
@@ -2164,11 +2202,25 @@ static int ubo_peek(const VkExec *ex, int st, int slot, uint64_t off, void *out,
     return 1;
 }
 
-// Fragment shader 3444fa67f4a6dd2e is the game's plain 1-sample passthrough copy (also used on scene_widen and for
-// the menu's 320x180 shrink). Richer composites such as 75ce7f12a9b636c5 (5 samples, ~80 ALU ops) are excluded so
-// sharpening, fades, grading or blending stay intact.
+// n bytes at off of compiler constant block c1 of stage st (stored after shader code at ctl + 0x700).
+static int c1_peek(const VkExec *ex, int st, uint32_t off, void *out, size_t n) {
+    if (!ex->bound[st]) return 0;
+    const uint8_t *ctl, *code;
+    uint32_t len, c1;
+    if (!find_stage(ex->bound[st], st, &ctl, &code, &len)) return 0;
+    memcpy(&c1, ctl + 0x700, 4);
+    if (c1 >= len || off > len - c1 || n > len - c1 - off) return 0;
+    memcpy(out, code + c1 + off, n);
+    return 1;
+}
+
+// Fragment shader 3444fa67f4a6dd2e (12e23e7c4935969f on Intel Iris Xe sg=32) is the game's plain 1-sample passthrough
+// copy (also used on scene_widen and for the menu's 320x180 shrink). Richer composites such as 75ce7f12a9b636c5
+// (5 samples, ~80 ALU ops) are excluded so sharpening, fades, grading or blending stay intact.
 static int tup_plain_resample(const GfxShader *fs) {
-    return fs && gfx_shader_spirv_fnv(fs) == 0x3444fa67f4a6dd2eull;
+    if (!fs) return 0;
+    uint64_t h = gfx_shader_spirv_fnv(fs);
+    return h == 0x3444fa67f4a6dd2eull || h == 0x12e23e7c4935969full;
 }
 
 static int tup_samples_image(const VkExec *ex, VkImage img) {
@@ -2181,8 +2233,290 @@ static int tup_samples_image(const VkExec *ex, VkImage img) {
 
 // 1: the draw is one of the reconstruction's and is skipped. The first captures colour (texture slot 0), motion (2),
 // depth (3) and, from its block c4, the jitter phase ([2].z); the last records the upscaler into its target instead.
-static int tup_draw(VkExec *ex, const GfxShader *fs) {
+static int tup_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
     int role = vk_tup_role(fs);
+    // Anti-banding tonemap replacement (prog 211, fs 8783a72167213db6): detected structurally by its unique
+    // 1x RGBA8 target + 3 textures (slot 0 R11G11B10F HDR, slot 2 16x16x16 3D LUT, slot 4 1x1 R16F exposure).
+    // When cutscene linear-HDR FSR/DLSS ran (TU.cut_hdr_ready), tonemaps T.out_fp16 -> T.out at full output resolution.
+    // When XC3_DITHER=1, also replaces XC3's scene-res tonemap with unquantized FP16 + TPDF-IGN dithered RGBA8.
+    if (!role && !TU.captured && (vk_tup_dither_on() || TU.cut_hdr_ready) && ex->pass_ncolor == 1 && !ex->depth.image &&
+        count <= 6 && !ex->pipe.color.blend_en) {
+        const VkExecTarget *t = &ex->color[0];
+        if (t->image && t->img && t->img->format == VK_FORMAT_R8G8B8A8_UNORM &&
+            t->level == 0 && t->base_layer == 0 && t->layers == 1 && t->width >= 320 && t->height >= 180) {
+            const GfxShaderRes *tres = NULL;
+            VkTupImage hdr = {0}, lut = {0}, exp = {0};
+            uint32_t lut_d = 0;
+            if (gfx_shader_resources(fs, GFX_RES_TEX, &tres) == 3 &&
+                tup_image(ex, 0, &hdr) && hdr.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+                hdr.w == t->width && hdr.h == t->height &&
+                tup_image_3d(ex, 2, &lut, &lut_d) && lut.format == VK_FORMAT_R8G8B8A8_UNORM &&
+                lut.w == 16 && lut.h == 16 && lut_d == 16 &&
+                tup_image(ex, 4, &exp) && exp.format == VK_FORMAT_R16_SFLOAT && exp.w == 1 && exp.h == 1) {
+                float c3[16];
+                if (ubo_peek(ex, NVN_STAGE_FS, 3, 0, c3, sizeof c3) &&
+                    c3[8] > 0.05f && c3[8] < 4.0f && c3[14] > 0.5f && c3[14] <= 1.0f &&
+                    c3[15] >= 0.0f && c3[15] < 0.25f) {
+                    VkTupTonemap tm = {
+                        .hdr_in = hdr, .lut_in = lut, .exp_in = exp,
+                        .out = {t->image, t->img->format, VK_IMAGE_ASPECT_COLOR_BIT, t->width, t->height},
+                        .gamma = c3[8], .lut_scale = c3[14], .lut_bias = c3[15],
+                    };
+                    int broke = 0;
+                    if (TU.cut_hdr_ready && hdr.image == TU.cut_hdr_img) {
+                        vk_exec_barrier(ex);
+                        broke = 1;
+                        if (vk_tup_cut_tonemap(ex->cb, &tm)) {
+                            TU.cut_out_ready = 1;
+                            TU.cut_sdr_img = t->image;
+                            ex->recorded++;
+                        }
+                    }
+                    if (vk_tup_dither_on()) {
+                        if (!broke) {
+                            vk_exec_barrier(ex);
+                            broke = 1;
+                        }
+                        if (vk_tup_tonemap(ex->cb, &tm)) {
+                            if (TU.cut_armed && hdr.image == TU.cut_hdr_img) TU.cut_sdr_img = t->image;
+                            ex->recorded++;
+                            ex->dirty = VK_EXEC_DIRTY_ALL;
+                            vk_exec_draw_new_cb();
+                            static int tm_logged;
+                            if (!tm_logged++)
+                                rt_log("vk: anti-banding: tonemap hooked (%ux%u, gamma %.3f, lut %.4f/%.4f, fs %016llx)",
+                                       t->width, t->height, tm.gamma, tm.lut_scale, tm.lut_bias,
+                                       (unsigned long long)gfx_shader_spirv_fnv(fs));
+                            return 1;
+                        }
+                    }
+                    if (broke) {
+                        vk_exec_pass_begin(ex);
+                        ex->dirty = VK_EXEC_DIRTY_ALL;
+                        vk_exec_draw_new_cb();
+                    }
+                    return 0;
+                }
+            }
+        }
+    }
+    // Cutscene linear-HDR temporal upscaling pipeline:
+    //   1. At HDR TAA (prog 248 on camera cuts, prog 252 on normal frames): dispatch FSR 3 / DLSS / DLAA in linear HDR
+    //      BEFORE DoF, Bloom, and Tonemap into T.out_fp16, then let XC3's own prog 248/252 run unmodified so XC3's
+    //      auto-exposure, half-res DoF bokeh, and Bloom all compute from temporally stable TAA'd HDR.
+    //   2. At DoF composite (prog 198) and Bloom composite (prog 408) onto t3: mirror each pass onto T.out_fp16 at
+    //      output resolution (1920x1080) and let XC3's own draw proceed.
+    //   3. At Tonemap (prog 211 above): tonemap T.out_fp16 -> T.out at output resolution with optional TPDF-IGN dither.
+    //   4. At Final Composite (prog 257/261): copy T.out directly into the frame target.
+    if (!role && !TU.captured && !TU.failed && vk_tup_mode() != VK_TUP_OFF) {
+        if (!TU.cut_armed && ex->pass_ncolor == 4 && !ex->depth.image && count <= 6 &&
+            ex->color[0].image && ex->color[0].img && ex->color[1].image && ex->color[1].img &&
+            ex->color[2].image && ex->color[2].img && ex->color[3].image && ex->color[3].img &&
+            ex->color[0].img->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+            ex->color[1].img->format == VK_FORMAT_R8G8B8A8_UNORM &&
+            ex->color[2].img->format == VK_FORMAT_R16_SFLOAT &&
+            ex->color[3].img->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+            ex->color[0].level == 0 && ex->color[0].base_layer == 0 && ex->color[0].layers == 1 &&
+            ex->color[0].width >= 320 && ex->color[0].height >= 180 &&
+            ex->color[1].width == ex->color[0].width && ex->color[1].height == ex->color[0].height &&
+            ex->color[2].width == ex->color[0].width && ex->color[2].height == ex->color[0].height &&
+            ex->color[3].width == ex->color[0].width && ex->color[3].height == ex->color[0].height) {
+            uint32_t w = ex->color[0].width, h = ex->color[0].height;
+            VkTupImage hdr_in = {0}, mot = {0}, dep = {0};
+            int is_cut = -1;
+            if (tup_image(ex, 0, &hdr_in) && hdr_in.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+                hdr_in.w == w && hdr_in.h == h) {
+                if (tup_image(ex, 1, &mot) && mot.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                    tup_image(ex, 2, &dep) && (dep.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+                    mot.w >= w && mot.h >= h && dep.w >= w && dep.h >= h)
+                    is_cut = 1;
+                else if (tup_image(ex, 2, &mot) && mot.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                         tup_image(ex, 5, &dep) && (dep.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+                         mot.w >= w && mot.h >= h && dep.w >= w && dep.h >= h)
+                    is_cut = 0;
+            }
+            if (is_cut >= 0) {
+                float c4[24] = {0};
+                int has_c4 = ubo_peek(ex, NVN_STAGE_FS, 4, 0, c4, sizeof c4);
+                uint32_t rw = w, rh = h;
+                if (has_c4 && c4[12] >= 64.0f && c4[13] >= 64.0f && c4[12] <= (float)w && c4[13] <= (float)h)
+                    rw = (uint32_t)c4[12], rh = (uint32_t)c4[13];
+                const char *js = cfg_get("XC3_TUP_JITTER");
+                float jsign = (js && !strcmp(js, "-1")) ? -1.0f : 1.0f;
+                float jx = 0.0f, jy = 0.0f, fov = 1.222f, near_z = 0.1f;
+                if (TU.has_cam) {
+                    fov = 2.0f * atanf(1.0f / TU.cam_p11);
+                    float nz = TU.cam_p23 / (TU.cam_p22 - 1.0f);
+                    if (nz > 0.001f && nz < 10.0f) near_z = nz;
+                }
+                // Prefer prog 248/252's own fs ubo c4[2].xy = (0.5 * P02, 0.5 * P12): guaranteed to be the exact
+                // per-frame Halton jitter even if an earlier G-buffer draw bound an unjittered projection matrix.
+                if (has_c4 && (c4[8] != 0.0f || c4[9] != 0.0f)) {
+                    jx = -c4[8] * (float)rw * jsign;
+                    jy = +c4[9] * (float)rh * jsign;
+                } else if (TU.has_cam) {
+                    jx = -0.5f * TU.cam_p02 * (float)rw * jsign;
+                    jy = +0.5f * TU.cam_p12 * (float)rh * jsign;
+                }
+                if (fabsf(jx) > 1.0f || fabsf(jy) > 1.0f) jx = jy = 0.0f;
+                if (is_cut || TU.last_path != 2) vk_tup_reset();
+                TU.last_path = 2;
+
+                unsigned out[2], scene[2];
+                res_sizes(out, scene);
+                VkTupFrame f = {0};
+                f.color = hdr_in;
+                f.depth = dep;
+                f.motion = mot;
+                if (!is_cut) {
+                    VkTupImage react = {0};
+                    if (tup_image(ex, 7, &react) && react.format == VK_FORMAT_R8_UNORM &&
+                        react.w >= w && react.h >= h)
+                        f.reactive = react;
+                }
+                f.out.w = out[0], f.out.h = out[1];
+                f.rw = rw, f.rh = rh;
+                f.jitter[0] = jx, f.jitter[1] = jy;
+                f.near_z = near_z, f.fov_y = fov;
+                f.hdr = 1;
+
+                static unsigned cut_dbg;
+                if (cfg_get("XC3_TUP_DEBUG") && (is_cut || cut_dbg < 12)) {
+                    cut_dbg++;
+                    rt_log("vk: temporal upscale: cutscene linear-HDR %s (%ux%u -> %ux%u, jitter %.4f %.4f, c4[2] %.6f %.6f, fov %.3f, near %.3f, fs %016llx)",
+                           is_cut ? "CUT/reset" : "frame", rw, rh, out[0], out[1], jx, jy, c4[8], c4[9], fov, near_z,
+                           (unsigned long long)gfx_shader_spirv_fnv(fs));
+                }
+                vk_exec_barrier(ex);
+                if (vk_tup_record(ex->cb, &f)) {
+                    TU.cut_armed = 1;
+                    TU.cut_hdr_ready = 1;
+                    TU.cut_out_ready = 0;
+                    TU.cut_hdr_img = ex->color[3].image;
+                    TU.cut_sdr_img = VK_NULL_HANDLE;
+                    TU.cut_w = w, TU.cut_h = h;
+                    ex->recorded++;
+                } else {
+                    TU.failed = 1;
+                    rt_log("vk: temporal upscale off: cutscene linear-HDR upscaler did not record; the game's TAA from now on");
+                }
+                vk_exec_pass_begin(ex);
+                ex->dirty = VK_EXEC_DIRTY_ALL;
+                vk_exec_draw_new_cb();
+                return 0;   // always let XC3's own prog 248/252 run unmodified for stable exposure/DoF/bloom
+            }
+        } else if (TU.cut_armed && ex->pass_ncolor == 1 && !ex->depth.image && count <= 6) {
+            const VkExecTarget *t = &ex->color[0];
+            if (TU.cut_hdr_ready && t->image && t->img && t->image == TU.cut_hdr_img && ex->pipe.color.blend_en) {
+                const GfxShaderRes *tres = NULL;
+                int ntex = gfx_shader_resources(fs, GFX_RES_TEX, &tres);
+                if (ntex == 3) {
+                    // DoF composite (prog 198, fs 6a04bc13127bd8b5): slot 0 RGBA8 linear depth meta, slot 1 RGBA16F
+                    // bokeh, slot 2 R16F near CoC -> mirror onto T.out_fp16 at output resolution.
+                    VkTupImage meta = {0}, bokeh = {0}, near_c = {0};
+                    if (tup_image(ex, 0, &meta) && meta.format == VK_FORMAT_R8G8B8A8_UNORM &&
+                        meta.w == t->width && meta.h == t->height &&
+                        tup_image(ex, 1, &bokeh) && bokeh.format == VK_FORMAT_R16G16B16A16_SFLOAT &&
+                        bokeh.w > 0 && bokeh.w <= t->width && bokeh.h > 0 && bokeh.h <= t->height &&
+                        tup_image(ex, 2, &near_c) && near_c.format == VK_FORMAT_R16_SFLOAT &&
+                        near_c.w > 0 && near_c.w <= t->width && near_c.h > 0 && near_c.h <= t->height) {
+                        float fc3[16] = {0};
+                        if (ubo_peek(ex, NVN_STAGE_FS, 3, 0, fc3, sizeof fc3)) {
+                            VkTupCutDof dof = {
+                                .meta_in = meta, .bokeh_in = bokeh, .near_in = near_c,
+                                .focus_far = fc3[4], .inv_range = fc3[5], .dof_strength = fc3[6], .power = fc3[7],
+                                .dx = fc3[12], .dy = fc3[13],
+                                .c1 = {8128.125f, 0.0f, 0.0f},
+                                .uv1_sb = {1.0f, 1.0f, 0.0f, 0.0f},
+                            };
+                            ubo_peek(ex, NVN_STAGE_VS, 3, 0, dof.uv1_sb, sizeof dof.uv1_sb);
+                            c1_peek(ex, NVN_STAGE_FS, 0, dof.c1, sizeof dof.c1);
+                            vk_exec_barrier(ex);
+                            if (vk_tup_cut_dof(ex->cb, &dof)) {
+                                ex->recorded++;
+                                static int dof_logged;
+                                if (!dof_logged++ && cfg_get("XC3_TUP_DEBUG"))
+                                    rt_log("vk: temporal upscale: cutscene DoF hooked (far %.3f inv %.4f str %.3f pow %.3f dx/dy %.5f/%.5f c1 %.3f/%.4f/%.4f uv1 %.3f/%.3f/%.3f/%.3f, fs %016llx)",
+                                           dof.focus_far, dof.inv_range, dof.dof_strength, dof.power, dof.dx, dof.dy,
+                                           dof.c1[0], dof.c1[1], dof.c1[2], dof.uv1_sb[0], dof.uv1_sb[1], dof.uv1_sb[2],
+                                           dof.uv1_sb[3], (unsigned long long)gfx_shader_spirv_fnv(fs));
+                            }
+                            vk_exec_pass_begin(ex);
+                            ex->dirty = VK_EXEC_DIRTY_ALL;
+                            vk_exec_draw_new_cb();
+                            return 0;
+                        }
+                    }
+                } else if (ntex == 1 && tres[0].slot == 0) {
+                    // Bloom additive composite (prog 408, fs e1ebeaa2563de206): slot 0 B10G11R11 half/low-res bloom.
+                    VkTupImage bloom = {0};
+                    if (tup_image(ex, 0, &bloom) && bloom.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+                        bloom.w < t->width && bloom.h < t->height) {
+                        float scale = 1.0f;
+                        if (ubo_peek(ex, NVN_STAGE_FS, 3, 16, &scale, sizeof scale)) {
+                            vk_exec_barrier(ex);
+                            if (vk_tup_cut_bloom(ex->cb, &bloom, scale)) {
+                                ex->recorded++;
+                                static int bloom_logged;
+                                if (!bloom_logged++ && cfg_get("XC3_TUP_DEBUG"))
+                                    rt_log("vk: temporal upscale: cutscene Bloom hooked (%ux%u, scale %.4f, fs %016llx)",
+                                           bloom.w, bloom.h, scale, (unsigned long long)gfx_shader_spirv_fnv(fs));
+                            }
+                            vk_exec_pass_begin(ex);
+                            ex->dirty = VK_EXEC_DIRTY_ALL;
+                            vk_exec_draw_new_cb();
+                            return 0;
+                        }
+                    }
+                }
+            }
+            if (t->image && t->img && t->img->format == VK_FORMAT_R8G8B8A8_UNORM) {
+                unsigned out[2], scene[2];
+                res_sizes(out, scene);
+                VkTupImage s0 = {0};
+                // 1. Final composite into the output frame (prog 257 copy / prog 261 sharpen): checked BEFORE the SDR
+                // chain tracker so 1:1 native-scale cutscenes (cut_w == out[0]) copy cleanly instead of overwriting sdr_img.
+                if (TU.cut_out_ready && TU.cut_sdr_img && !ex->pipe.color.blend_en && t->image != TU.cut_sdr_img &&
+                    t->img->width == out[0] && t->img->height == out[1] &&
+                    tup_presented(t->image, out[0], out[1], VK_FORMAT_R8G8B8A8_UNORM) != 0) {
+                    const GfxShaderRes *tres = NULL;
+                    if (gfx_shader_resources(fs, GFX_RES_TEX, &tres) == 1 && tres[0].slot == 0 &&
+                        tup_image(ex, 0, &s0) && s0.image == TU.cut_sdr_img &&
+                        s0.format == VK_FORMAT_R8G8B8A8_UNORM) {
+                        VkTupImage dst = {t->image, t->img->format, VK_IMAGE_ASPECT_COLOR_BIT, out[0], out[1]};
+                        vk_exec_barrier(ex);
+                        if (!vk_tup_cut_present(ex->cb, &dst)) {
+                            vk_exec_pass_begin(ex);
+                            ex->dirty = VK_EXEC_DIRTY_ALL;
+                            vk_exec_draw_new_cb();
+                            return 0;
+                        }
+                        TU.cut_armed = 0;
+                        TU.cut_hdr_ready = 0;
+                        TU.cut_out_ready = 0;
+                        TU.cut_sdr_img = VK_NULL_HANDLE;
+                        widen_now = widen_prev = 0;
+                        ex->recorded++;
+                        ex->dirty = VK_EXEC_DIRTY_ALL;
+                        vk_exec_draw_new_cb();
+                        static int cut_hook_logged;
+                        if (!cut_hook_logged++)
+                            rt_log("vk: temporal upscale: cutscene linear-HDR pipeline active (%ux%u -> %ux%u, replaced composite %016llx)",
+                                   TU.cut_w, TU.cut_h, out[0], out[1], (unsigned long long)gfx_shader_spirv_fnv(fs));
+                        return 1;
+                    }
+                }
+                // 2. Track Tonemap (cut_hdr_img -> scene-size RGBA8) and any scene-size SDR post-process before composite.
+                if (t->img->width == TU.cut_w && t->img->height == TU.cut_h &&
+                    tup_presented(t->image, t->img->width, t->img->height, VK_FORMAT_R8G8B8A8_UNORM) != 1 &&
+                    tup_image(ex, 0, &s0)) {
+                    if (s0.image == TU.cut_hdr_img ||
+                        (TU.cut_sdr_img && s0.image == TU.cut_sdr_img && t->image != TU.cut_sdr_img))
+                        TU.cut_sdr_img = t->image;
+                }
+            }
+        }
+    }
     // In real-time event scenes and the prologue battle (issue #69), XC3 composites the 2x reconstruction target
     // directly into the frame-size target through a scene-size viewport (widen_now == 1). When that draw is a known
     // unblended plain resample (3444fa67f4a6dd2e or VK_TUP_COPY) sampling the reconstruction target, replace it with a
@@ -2222,6 +2556,8 @@ static int tup_draw(VkExec *ex, const GfxShader *fs) {
             if (tup_image(ex, 0, &col) && col.format == VK_FORMAT_R8G8B8A8_UNORM &&
                 (col.image == TU.last_color_img || (col.w * 2 == t->img->width && col.h * 2 == t->img->height))) {
                 vk_tup_reset();   // discard stale temporal history across the cut
+                TU.last_path = 1;
+                TU.cut_armed = TU.cut_hdr_ready = TU.cut_out_ready = 0;
                 TU.ran = 1;
                 TU.delivered = 0;
                 static unsigned cut_n;
@@ -2298,6 +2634,9 @@ static int tup_draw(VkExec *ex, const GfxShader *fs) {
         return 0;
     }
     if (role == VK_TUP_FIRST) {
+        if (TU.last_path == 2) vk_tup_reset();
+        TU.last_path = 1;
+        TU.cut_armed = TU.cut_hdr_ready = TU.cut_out_ready = 0;
         TU.captured = 0;
         TU.delivered = 0;
         TU.ran = 0;
@@ -2468,11 +2807,26 @@ static void tup_fixup_sampled(VkExec *ex, const GfxShader *fs) {
 // submission in queue order and before the present's blit (vk_backend.c present_image flushes the upload batch). Each
 // present also notes its image for tup_presented.
 void vk_exec_tup_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h) {
+    if (TU.cut_armed && cfg_get("XC3_TUP_DEBUG")) {
+        static unsigned cut_missed;
+        if (!cut_missed++ || cut_missed % 60 == 0)
+            rt_log("vk: temporal upscale: cutscene TAA armed without final composite (%u frames so far, sdr %d)",
+                   cut_missed, TU.cut_sdr_img != VK_NULL_HANDLE);
+    }
     TU.captured = 0;
     TU.ran = 0;
+    TU.has_cam = 0;
+    TU.cut_armed = 0;
+    TU.cut_hdr_ready = 0;
+    TU.cut_out_ready = 0;
+    TU.cut_hdr_img = VK_NULL_HANDLE;
+    TU.cut_sdr_img = VK_NULL_HANDLE;
     TU.done.image = VK_NULL_HANDLE;
     TU.delivered = 0;
     TU.frame_depth.image = VK_NULL_HANDLE;
+    vk_tup_frame_end();
+    vk_ao_frame();
+    vk_aniso_sync();
     if (img && (TP.img[0] != img || TP.w != w || TP.h != h || TP.fmt != fmt)) {
         if (TP.w != w || TP.h != h || TP.fmt != fmt) memset(&TP, 0, sizeof TP);
         int k = 0;
@@ -2587,6 +2941,23 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     }
     if (!ex->in_pass) ex->dirty |= VK_EXEC_DIRTY_VIEWPORT | VK_EXEC_DIRTY_SCISSOR;
     vk_exec_pass_begin(ex);
+    if ((vk_ao_need_proj() || ((!TU.has_cam || (TU.cam_p02 == 0.0f && TU.cam_p12 == 0.0f)) && vk_tup_mode() != VK_TUP_OFF)) &&
+        ex->pass_ncolor >= 5 && ex->bound[NVN_STAGE_FS]) {
+        float c3[28];
+        if (ubo_peek(ex, NVN_STAGE_VS, 3, 0, c3, sizeof c3) &&
+            fabsf(c3[26] + 1.0f) < 1e-3f && c3[12] > 0.1f && c3[17] > 0.1f &&
+            c3[22] < -0.5f && c3[23] < -0.001f) {
+            if (vk_ao_need_proj())
+                vk_ao_set_proj((float[4]){c3[22], c3[23], c3[12], c3[17]});
+            if ((!TU.has_cam || (TU.cam_p02 == 0.0f && TU.cam_p12 == 0.0f && (c3[14] != 0.0f || c3[18] != 0.0f))) &&
+                ex->depth.image && ex->pass_w >= 320 &&
+                fabsf(c3[13]) < 1e-3f && fabsf(c3[16]) < 1e-3f) {
+                TU.cam_p02 = c3[14], TU.cam_p12 = c3[18], TU.cam_p11 = c3[17];
+                TU.cam_p22 = c3[22], TU.cam_p23 = c3[23];
+                TU.has_cam = 1;
+            }
+        }
+    }
     // Heuristic ("last matching depth"): XC3 ping-pongs its scene depth target each frame, so record the most recent
     // depth attachment matching the reconstruction's depth format and size for camera-cut dispatches.
     if (TU.last_depth_w && ex->depth.image && ex->depth.img && ex->depth.img->format == TU.last_depth_fmt &&
@@ -2630,8 +3001,9 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         if (gs_wait) gs = shader_for(ex, NVN_STAGE_GS, &has_gs, NULL, 1);
     }
     if (!vs || (has_fs && !fs) || (has_gs && !gs)) return 0;
-    if (fs && tup_draw(ex, fs)) return 0;
+    if (fs && tup_draw(ex, fs, count)) return 0;
     if (fs && cut_exposure_fix(ex, fs)) return 0;
+    if (fs && vk_ao_draw(ex, count)) return 0;
     if (fs && TU.fix.image) tup_fixup_sampled(ex, fs);
     uint32_t fbl = feedback_prepare(ex, fs);
     VkPipeState s = ex->pipe;
