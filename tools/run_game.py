@@ -33,7 +33,7 @@ SAVES = ROOT / 'build' / 'save-backup'
 SLOTS = ROOT / 'build' / 'run-slots'
 GPU_LOCK = ROOT / 'build' / '.gpu-run.lock'
 LOCK_OFFSET = 1 << 16   # Windows byte-range lock sits past the holder text, so other processes can still read it
-MAX_RUNS = int(os.environ.get('XC3_MAX_RUNS', '3'))   # more parallel runs exhaust device memory (16 GB RX 9070)
+MAX_RUNS = int(os.environ.get('XC3_MAX_RUNS', '1'))   # one game at a time; parallel runs skew timings and exhaust device memory
 
 
 def count(image):
@@ -157,6 +157,9 @@ def main():
     ap.add_argument('--seconds', type=float, required=True,
                     help='game time to run: the run ends once the world clock (game time since the save loaded) passed '
                          'this many seconds (shot is taken of that frame)')
+    ap.add_argument('--timeout', type=float,
+                    help='wall-clock seconds before the game is killed (rc 124), for a game that hangs or never '
+                         'reaches the world clock --seconds asks for; default --seconds plus 300')
     ap.add_argument('--tag', default='run', help='names the profile copy and the log')
     ap.add_argument('--shot', type=Path, help='PNG of the last frame; turns async pipeline builds off (boot.c)')
     ap.add_argument('--log', type=Path, help='default: <exe dir>/logs/<tag>.log')
@@ -194,7 +197,14 @@ def main():
                 proc = subprocess.Popen(args, cwd=exe_dir, env=env, stdout=f, stderr=subprocess.STDOUT)
                 if not a.show:
                     threading.Thread(target=keep_in_background, args=(proc,), daemon=True).start()
-                rc = proc.wait()
+                limit = a.timeout if a.timeout is not None else a.seconds + 300
+                try:
+                    rc = proc.wait(timeout=limit)
+                except subprocess.TimeoutExpired:
+                    subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)], capture_output=True)
+                    proc.wait()
+                    rc = 124
+                    f.write(f'run_game: killed after {limit:.0f} s of wall time\n')
                 f.write(f'run_game: rc={rc} wall={time.time() - start:.0f}s; others running after: '
                         f'xc3.exe {count("xc3.exe")}, ninja.exe {count("ninja.exe")}\n')
         finally:
