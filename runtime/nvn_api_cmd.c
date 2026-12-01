@@ -819,9 +819,16 @@ static float ui_median(const float *v, int n) {
 // to a side.
 #define UI_LAYOUT_FILE 0x18    // list entry - 0x20 + 0x38
 #define UI_TITLE_PANE "mc_TitleShortcut"
+// The colony gauge (#127: the colony's affinity stars and its clock, panes mc_Gauge, mc_Respect, mc_Clock) sits left of
+// the minimap, its right end at about 0.75 of the canvas, short of UI_EDGE_REACH, so the rules above kept it at the
+// centre while the minimap went to the edge. A layout whose file names UI_COLONY_PANE goes to the right side whenever
+// its median is right of UI_EDGE_SIDE, without the reach and the hold; at the centre (a colony menu) it stays.
+#define UI_COLONY_PANE "mc_Respect"
 #define UI_LAGP_BACK 0x10000   // how far before the pointer the file's header may start
 #define UI_LAGP_SPAN 0x20000   // how much of the file is searched
-static int ui_is_title(uint64_t node) {
+// The node's layout file as loaded: its LAGP block and how much of it is readable (at most UI_LAGP_SPAN); 0 when the
+// node does not lead to one.
+static size_t ui_layout_file(uint64_t node, const char **file) {
     uint64_t at = node + UI_LAYOUT_FILE, q, r, base = 0;
     if (!plat_mem_readable(at, 8) || !(q = *(uint64_t *)(uintptr_t)at) || (q & 7) || !plat_mem_readable(q, 8)) return 0;
     r = *(uint64_t *)(uintptr_t)q & ~3ull;
@@ -836,11 +843,26 @@ static int ui_is_title(uint64_t node) {
     if (!base) return 0;
     uint64_t end = base;
     while (end < base + UI_LAGP_SPAN && plat_mem_readable(end & ~0xfffull, 0x1000)) end = (end & ~0xfffull) + 0x1000;
-    const char *b = (const char *)(uintptr_t)base, *name = UI_TITLE_PANE;
-    size_t n = end - base, len = strlen(name);
+    *file = (const char *)(uintptr_t)base;
+    return end - base;
+}
+
+// The node's layout file names a pane `name`.
+static int ui_layout_has(const char *b, size_t n, const char *name) {
+    size_t len = strlen(name);
     for (size_t i = 0; i + len <= n; i++)
         if (b[i] == name[0] && !memcmp(b + i, name, len)) return 1;
     return 0;
+}
+
+// What the node's layout file says about it: UI_KIND_TITLE, UI_KIND_RIGHT or UI_KIND_OTHER.
+enum { UI_KIND_UNKNOWN, UI_KIND_OTHER, UI_KIND_TITLE, UI_KIND_RIGHT };
+static int ui_layout_kind(uint64_t node) {
+    const char *b;
+    size_t n = ui_layout_file(node, &b);
+    if (n && ui_layout_has(b, n, UI_TITLE_PANE)) return UI_KIND_TITLE;
+    if (n && ui_layout_has(b, n, UI_COLONY_PANE)) return UI_KIND_RIGHT;
+    return UI_KIND_OTHER;
 }
 
 // lo and hi: the node's leftmost and rightmost element ends; moving: it may not move to a side now.
@@ -857,7 +879,7 @@ static float ui_shift(uint64_t node, float lo, float hi, float k) {
         uint32_t frame, centred, moved;   // the frame drawn last, the first of its run at the centre, the last move
         float c[UI_NODE_CENTRES], lw, rw, lo, hi;   // lo, hi: the leftmost and rightmost element ends
         float plo, phi, pmid;                       // the frame before: its ends and median
-        int n, pn, have, side, hold, posok, title;   // title: 0 not looked at, 1 another layout, 2 the title
+        int n, pn, have, side, hold, posok, kind;   // kind: UI_KIND_*, from the layout file (ui_layout_kind)
     } seen[32];
     static _Thread_local unsigned next;
     if (!node) return 0;
@@ -904,8 +926,12 @@ static float ui_shift(uint64_t node, float lo, float hi, float k) {
     if (!seen[i].have)   // the node's first frame: what it has drawn so far
         seen[i].side = ui_spans(seen[i].lw, seen[i].rw) ? 0
                      : ui_side_for(seen[i].side, ui_median(seen[i].c, seen[i].n), seen[i].lo, seen[i].hi, 0);
-    if (seen[i].side && !seen[i].title) seen[i].title = ui_is_title(node) ? 2 : 1;
-    if (seen[i].title == 2) return 0;
+    // The layout file is read once per node, and only when it decides something: a node going to a side may be the
+    // title, a node right of the centre may be the colony gauge.
+    float now = seen[i].have ? seen[i].pmid : ui_median(seen[i].c, seen[i].n);
+    if (!seen[i].kind && (seen[i].side || now > UI_EDGE_SIDE)) seen[i].kind = ui_layout_kind(node);
+    if (seen[i].kind == UI_KIND_TITLE) return 0;
+    if (seen[i].kind == UI_KIND_RIGHT) seen[i].side = now > UI_EDGE_SIDE ? 1 : 0;
     return seen[i].side < 0 ? k - 1 : seen[i].side > 0 ? 1 - k : 0;
 }
 
