@@ -56,8 +56,9 @@
 #define SLOTS 8
 
 // The Vulkan back-end description of ffx_api/vk/ffx_api_vk.h (FidelityFX SDK 1.1.4), which C cannot include: it names
-// its structures without the struct tag. Same layout and type value.
-#define FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK 0x0000003u
+// its structures without the struct tag. Same layout and type value; SDK 2.x (optional libffx_vk_linux.so) uses 0x01000003.
+#define FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK    0x0000003u
+#define FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_V2 0x01000003u
 struct ffxCreateBackendVKDesc {
     ffxCreateContextDescHeader header;
     VkDevice vkDevice;
@@ -89,7 +90,8 @@ static struct {
 
 static struct {
     int tried, ok;                      // ok: the input pass exists
-    int ffx_tried;                      // amd_fidelityfx_vk.dll looked for (lib: found)
+    int ffx_tried;                      // FidelityFX library looked for (lib: found)
+    int ffx_v2;                         // 1: libffx_vk_linux.so (FidelityFX SDK 2.x backend desc type)
     int mode, logged_mode;              // VK_TUP_* of the frame before; the last one logged
     void *lib;
     PfnFfxCreateContext create;
@@ -164,6 +166,21 @@ static void ffx_message(uint32_t type, const wchar_t *msg) {
     rt_log("vk: FSR %s: %s", type == FFX_API_MESSAGE_TYPE_ERROR ? "error" : "warning", b);
 }
 
+static int load_ffx_syms(void *lib, const char *path) {
+    T.create = (PfnFfxCreateContext)plat_lib_sym(lib, "ffxCreateContext");
+    T.destroy = (PfnFfxDestroyContext)plat_lib_sym(lib, "ffxDestroyContext");
+    T.dispatch = (PfnFfxDispatch)plat_lib_sym(lib, "ffxDispatch");
+    T.query = (PfnFfxQuery)plat_lib_sym(lib, "ffxQuery");
+    if (!T.create || !T.destroy || !T.dispatch || !T.query) {
+        rt_log("vk: FSR 3 off: %s lacks the FidelityFX API entry points", path);
+        T.create = NULL, T.destroy = NULL, T.dispatch = NULL, T.query = NULL;
+        plat_lib_close(lib);
+        return 0;
+    }
+    T.lib = lib;
+    return 1;
+}
+
 static int load_ffx(void) {
     if (T.ffx_tried) return T.lib != NULL;
     T.ffx_tried = 1;
@@ -172,22 +189,54 @@ static int load_ffx(void) {
     char *slash = strrchr(path, '\\');
     if (!slash) slash = strrchr(path, '/');
     if (!slash) return 0;
+#ifdef _WIN32
     strcpy(slash + 1, "amd_fidelityfx_vk.dll");
-    T.lib = plat_lib_open(path);
-    if (!T.lib) {
+    void *lib = plat_lib_open(path);
+    if (!lib) {
         rt_log("vk: FSR 3 off: %s is missing (tools/fetch_upscalers.py puts it there)", path);
         return 0;
     }
-    T.create = (PfnFfxCreateContext)plat_lib_sym(T.lib, "ffxCreateContext");
-    T.destroy = (PfnFfxDestroyContext)plat_lib_sym(T.lib, "ffxDestroyContext");
-    T.dispatch = (PfnFfxDispatch)plat_lib_sym(T.lib, "ffxDispatch");
-    T.query = (PfnFfxQuery)plat_lib_sym(T.lib, "ffxQuery");
-    if (!T.create || !T.destroy || !T.dispatch || !T.query) {
-        rt_log("vk: FSR 3 off: %s lacks the FidelityFX API entry points", path);
-        T.lib = NULL;
+    return load_ffx_syms(lib, path);
+#else
+    // Prefer a user-supplied native Linux build of AMD's FidelityFX SDK (libamd_fidelityfx_vk.so, issue #136).
+    strcpy(slash + 1, "libamd_fidelityfx_vk.so");
+    void *lib = plat_lib_open(path);
+    if (lib) {
+        if (load_ffx_syms(lib, path)) {
+            T.ffx_v2 = 0;
+            return 1;
+        }
         return 0;
     }
-    return 1;
+    // Optional, unbundled user-supplied ffx-vk-linux bridge loading AMD's FidelityFX SDK 2.x Vulkan DLLs from the same folder.
+    char dir[1024];
+    size_t dlen = (size_t)(slash - path);
+    if (dlen < sizeof dir) {
+        memcpy(dir, path, dlen);
+        dir[dlen] = 0;
+        strcpy(slash + 1, "libffx_vk_linux.so");
+        lib = plat_lib_open(path);
+        if (lib) {
+            int (*ffx_load)(const char *) = (int (*)(const char *))plat_lib_sym(lib, "ffxvkLoad");
+            if (!ffx_load || ffx_load(dir) != 0) {
+                const char *(*ffx_err)(void) = (const char *(*)(void))plat_lib_sym(lib, "ffxvkError");
+                rt_log("vk: FSR 3 off: %s failed to load DLLs from %s (%s)", path, dir,
+                       ffx_load && ffx_err ? ffx_err() : "missing ffxvkLoad");
+                plat_lib_close(lib);
+                return 0;
+            }
+            if (load_ffx_syms(lib, path)) {
+                T.ffx_v2 = 1;
+                rt_log("vk: FSR 3: loaded FidelityFX Vulkan upscaler via libffx_vk_linux.so");
+                return 1;
+            }
+            return 0;
+        }
+    }
+    strcpy(slash + 1, "libamd_fidelityfx_vk.so");
+    rt_log("vk: FSR 3 off: %s is missing", path);
+    return 0;
+#endif
 }
 
 static int init(VkCtx *c) {
@@ -317,9 +366,10 @@ static int ensure_ffx(VkCtx *c) {
     if (T.ctx && T.crw == T.rw && T.crh == T.rh && T.cow == T.ow && T.coh == T.oh) return 1;
     if (!load_ffx()) return 0;
     ffx_free();
-    struct ffxCreateBackendVKDesc be = {.header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK},
-                                        .vkDevice = c->device, .vkPhysicalDevice = c->phys,
-                                        .vkDeviceProcAddr = ffx_proc};
+    struct ffxCreateBackendVKDesc be = {
+        .header = {.type = T.ffx_v2 ? FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_V2
+                                    : FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK},
+        .vkDevice = c->device, .vkPhysicalDevice = c->phys, .vkDeviceProcAddr = ffx_proc};
     // The colour is tonemapped and gamma encoded; the depth grows with distance (0 near), toward a far plane the
     // projection puts at infinity.
     struct ffxCreateContextDescUpscale cd = {.header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE,
