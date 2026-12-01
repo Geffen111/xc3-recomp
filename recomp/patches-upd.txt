@@ -179,3 +179,11 @@ site draw_dist main f406a8 914b0809 91600809
 site draw_dist main f406b8 914bc808 91680808
 site draw_dist main f406c4 72a005e8 72a01408
 site draw_dist main f40710 52a0058a 52a0100a
+
+# tup_jitter (XC3_TUP_HALTON, vk_tup.c): replace XC3's 2-phase diagonal gameplay camera jitter (+/-0.25 px from
+# x19+0xb40) with a scale-appropriate Halton(2,3) sequence when a temporal upscaler (FSR 3 / DLSS / DLAA) is active.
+# Hooks main+0xeb7e1c right after ldp s0, s1, [x9] loads the pixel jitter and right before XC3 writes +0xd40/+0xd44
+# UV jitter (subtracted by the motion-vector passes), +0xd70/+0xd74 NDC jitter (added to P[0][2]/P[1][2]), and
+# +0xd90/+0xd94 pixel jitter. Returns without touching s0/s1 when XC3_UPSCALER is off (bilinear / fsr).
+set tup_jitter XC3_TUP_HALTON 1
+site tup_jitter main eb7e1c f9454909 f9454909 @call:f30

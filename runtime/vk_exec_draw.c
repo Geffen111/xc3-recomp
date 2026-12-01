@@ -2590,10 +2590,27 @@ static int tup_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
                     if (TU.last_rw >= 64 && TU.last_rh >= 64 && TU.last_rw <= col.w && TU.last_rh <= col.h)
                         f->rw = TU.last_rw, f->rh = TU.last_rh;
                 }
-                float sign = (jphase != 0.0f ? -1.0f : 1.0f) * (js && !strcmp(js, "-1") ? -1.0f : 1.0f);
-                f->jitter[0] = f->jitter[1] = 0.25f * sign;
+                float jsign = (js && !strcmp(js, "-1")) ? -1.0f : 1.0f;
+                uint32_t jrw = f->rw ? f->rw : col.w, jrh = f->rh ? f->rh : col.h;
                 f->near_z = 0.1f;
                 f->fov_y = 1.222f;
+                int got_j = 0;
+                if (TU.has_cam) {
+                    float jx = -0.5f * TU.cam_p02 * (float)jrw * jsign;
+                    float jy = +0.5f * TU.cam_p12 * (float)jrh * jsign;
+                    if (fabsf(jx) <= 1.0f && fabsf(jy) <= 1.0f && (jx != 0.0f || jy != 0.0f)) {
+                        f->jitter[0] = jx, f->jitter[1] = jy;
+                        got_j = 1;
+                    }
+                    float fov = 2.0f * atanf(1.0f / TU.cam_p11);
+                    if (fov > 0.1f && fov < 3.0f) f->fov_y = fov;
+                    float nz = TU.cam_p23 / (TU.cam_p22 - 1.0f);
+                    if (nz > 0.001f && nz < 10.0f) f->near_z = nz;
+                }
+                if (!got_j) {
+                    float sign = (jphase != 0.0f ? -1.0f : 1.0f) * jsign;
+                    f->jitter[0] = f->jitter[1] = 0.25f * sign;
+                }
                 f->out = (VkTupImage){t->image, t->img->format, VK_IMAGE_ASPECT_COLOR_BIT, t->img->width, t->img->height};
                 f->own_out = res_scene_on();
                 f->game_out = f->own_out ? f->out : (VkTupImage){0};
@@ -2653,23 +2670,44 @@ static int tup_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
         if (!tup_image(ex, 0, &f->color) || !tup_image(ex, 2, &f->motion) || !tup_image(ex, 3, &f->depth) ||
             !ubo_peek(ex, NVN_STAGE_FS, 4, 0, c4, sizeof c4) || !(f->depth.aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
             return 0;
-        // Phase 0 puts -1/(2 w) in the projection's [0][2] and +1/(2 h) in [1][2]: the picture moves a quarter pixel
-        // right and down. XC3_TUP_JITTER=-1 flips the sign (a check of the convention).
-        const char *js = cfg_get("XC3_TUP_JITTER");
-        float sign = (c4[10] != 0 ? -1.0f : 1.0f) * (js && !strcmp(js, "-1") ? -1.0f : 1.0f);
-        f->jitter[0] = f->jitter[1] = 0.25f * sign;
         // c4[0].xy: the size the scene drew this frame, inside its targets (smaller while the game's dynamic
         // resolution lowers it)
         if (c4[0] >= 64 && c4[1] >= 64 && c4[0] <= (float)f->color.w && c4[1] <= (float)f->color.h)
             f->rw = (uint32_t)c4[0], f->rh = (uint32_t)c4[1];
+        // Prefer the actual G-buffer projection matrix jitter (P[0][2] = 2*jx/rw, P[1][2] = 2*jy/rh), which works
+        // identically for both Halton(2,3) gameplay jitter (tup_jitter) and stock 2-phase +/-0.25 px jitter.
+        // Fall back to c4[2].z phase when no G-buffer projection was seen. XC3_TUP_JITTER=-1 flips the sign.
+        const char *js = cfg_get("XC3_TUP_JITTER");
+        float jsign = (js && !strcmp(js, "-1")) ? -1.0f : 1.0f;
+        uint32_t jrw = f->rw ? f->rw : f->color.w, jrh = f->rh ? f->rh : f->color.h;
         f->near_z = 0.1f;
         f->fov_y = 1.222f;
-        static int said;
-        if (!said && cfg_get("XC3_TUP_DEBUG")) {
-            said = 1;
-            rt_log("vk: temporal upscale: colour %ux%u motion %ux%u depth %ux%u; c4 %g %g %g %g | %g %g %g %g | %g %g %g %g",
-                   f->color.w, f->color.h, f->motion.w, f->motion.h, f->depth.w, f->depth.h, c4[0], c4[1], c4[2], c4[3],
-                   c4[4], c4[5], c4[6], c4[7], c4[8], c4[9], c4[10], c4[11]);
+        int got_j = 0;
+        if (TU.has_cam) {
+            float jx = -0.5f * TU.cam_p02 * (float)jrw * jsign;
+            float jy = +0.5f * TU.cam_p12 * (float)jrh * jsign;
+            if (fabsf(jx) <= 1.0f && fabsf(jy) <= 1.0f && (jx != 0.0f || jy != 0.0f)) {
+                f->jitter[0] = jx, f->jitter[1] = jy;
+                got_j = 1;
+            }
+            float fov = 2.0f * atanf(1.0f / TU.cam_p11);
+            if (fov > 0.1f && fov < 3.0f) f->fov_y = fov;
+            float nz = TU.cam_p23 / (TU.cam_p22 - 1.0f);
+            if (nz > 0.001f && nz < 10.0f) f->near_z = nz;
+        }
+        if (!got_j) {
+            float sign = (c4[10] != 0 ? -1.0f : 1.0f) * jsign;
+            f->jitter[0] = f->jitter[1] = 0.25f * sign;
+        }
+        static unsigned said;
+        if (cfg_get("XC3_TUP_DEBUG") && said++ < 16) {
+            if (said == 1)
+                rt_log("vk: temporal upscale: colour %ux%u motion %ux%u depth %ux%u; c4 %g %g %g %g | %g %g %g %g | %g %g %g %g",
+                       f->color.w, f->color.h, f->motion.w, f->motion.h, f->depth.w, f->depth.h, c4[0], c4[1], c4[2], c4[3],
+                       c4[4], c4[5], c4[6], c4[7], c4[8], c4[9], c4[10], c4[11]);
+            rt_log("vk: temporal upscale: gameplay jitter (%.4f, %.4f) [%s] rw=%ux%u fov=%.3f near=%.4f (p02=%.6f p12=%.6f)",
+                   f->jitter[0], f->jitter[1], got_j ? "cam_proj" : "c4_phase", jrw, jrh, f->fov_y, f->near_z,
+                   TU.cam_p02, TU.cam_p12);
         }
         TU.last_color_img = f->color.image;
         TU.last_motion_tex = ex->tex[NVN_STAGE_FS][2];

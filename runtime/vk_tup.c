@@ -30,12 +30,14 @@
 #include "vk.h"
 
 #include <float.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
 
 #include "cfg.h"
+#include "dispatch.h"
 #include "host.h"
 #include "platform/platform.h"
 // ffx_api.h marks its entry points __declspec(dllexport) on every target; only the function pointer types are used
@@ -1352,4 +1354,59 @@ void vk_tup_release(void) {
     if (T.layout) vkDestroyPipelineLayout(c->device, T.layout, NULL);
     if (T.dsl) vkDestroyDescriptorSetLayout(c->device, T.dsl, NULL);
     memset(&T, 0, sizeof T);
+}
+
+// ---- gameplay Halton(2,3) camera jitter (patch set tup_jitter, XC3_TUP_HALTON)
+#define TUP_JITTER_HOOK 0xf30   // patch page offset of tup_jitter_hook (patches-upd.txt, @call:f30)
+
+static float halton_seq(uint32_t i, uint32_t base) {
+    float f = 1.0f, r = 0.0f;
+    while (i > 0) {
+        f /= (float)base;
+        r += f * (float)(i % base);
+        i /= base;
+    }
+    return r;
+}
+
+static void tup_jitter_hook(Cpu *c) {
+    if (vk_tup_mode() == VK_TUP_OFF) return;
+    uint64_t scene_cfg = c->x[23];
+    uint64_t view = c->x[9];
+    if (!scene_cfg || !view) return;
+    // Only override gameplay 2x2 TUP mode (scene_cfg + 0x20b0 != 0); cutscenes already use XC3's Halton(2,3) table.
+    if (!*(const uint8_t *)(uintptr_t)(scene_cfg + 0x20b0)) return;
+    uint32_t rw = *(const uint32_t *)(uintptr_t)(view + 0x34);
+    uint32_t rh = *(const uint32_t *)(uintptr_t)(view + 0x38);
+    if (rw < 320 || rh < 180) return;
+
+    unsigned out[2], scene[2];
+    res_sizes(out, scene);
+    // AMD FSR 3 / NVIDIA DLSS standard phase count: ceil(8 * (out_w / rw)^2), clamped to [8, 64].
+    float ratio = out[0] > rw ? (float)out[0] / (float)rw : 1.0f;
+    uint32_t phases = (uint32_t)ceilf(8.0f * ratio * ratio);
+    if (phases < 8) phases = 8;
+    if (phases > 64) phases = 64;
+
+    static uint32_t idx;
+    uint32_t phase = idx % phases;
+    idx = (phase + 1) % phases;
+
+    float jx = halton_seq(phase + 1, 2) - 0.5f;
+    float jy = halton_seq(phase + 1, 3) - 0.5f;
+    uint32_t bx, by;
+    memcpy(&bx, &jx, 4);
+    memcpy(&by, &jy, 4);
+    c->v[0] = bx;
+    c->v[1] = by;
+
+    static unsigned logged;
+    if (!logged++ || (cfg_get("XC3_TUP_DEBUG") && logged <= 16))
+        rt_log("vk: temporal upscale: Halton(2,3) gameplay jitter phase %u/%u (%.4f, %.4f) for %ux%u -> %ux%u (view %u)",
+               phase, phases, jx, jy, rw, rh, out[0], out[1], (unsigned)c->x[20]);
+}
+
+void vk_tup_jitter_init(void) {
+    if (!rt_patch_enabled(rt_patch_set("tup_jitter"))) return;
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + TUP_JITTER_HOOK, tup_jitter_hook);
 }
