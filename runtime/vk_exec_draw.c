@@ -27,6 +27,7 @@
 #include "nvn_hmap.h"
 #include "vk.h"
 #include "vk_exec.h"
+#include "vk_fg.h"
 #include "platform/platform.h"
 
 #define MAX_BINDINGS 128
@@ -2106,6 +2107,7 @@ static struct {
     VkTupImage done;   // scaled scene: our upscaler's result at the frame size, for after the game's copy
     VkTupImage fix;    // scaled scene: the image still to be brought into the frame (tup_fixup)
     VkImage copy_dst;  // scaled scene: the target of the game's copy, never the frame
+    VkTupImage bare;   // the frame the game's copy drew into: kept as the picture without the HUD at the next draw
 } TU;
 
 static int tup_image(const VkExec *ex, int slot, VkTupImage *o) {
@@ -2149,6 +2151,10 @@ static int tup_draw(VkExec *ex, const GfxShader *fs) {
                                                   t->img->height};
         }
         TU.done.image = VK_NULL_HANDLE;
+        // HDR and frame generation compare the presented picture with the one without the interface: the frame as this
+        // copy leaves it, taken at the next draw (tup_keep_bare). The scaled path's copy goes into a scene-size target.
+        if ((vk_hdr_active() || vk_fg_mode() != VK_FG_OFF) && !res_scene_on() && t->image && t->img)
+            TU.bare = (VkTupImage){t->image, t->img->format, VK_IMAGE_ASPECT_COLOR_BIT, t->img->width, t->img->height};
         return 0;
     }
     if (role == VK_TUP_FIRST) {
@@ -2360,8 +2366,19 @@ static void scene_widen(VkExec *ex) {
     if (!said++) rt_log("vk: scaled scene: a draw of %gx%g into the %ux%u frame is stretched over it", w, h, out[0], out[1]);
 }
 
+// The draw after the game's copy (tup_draw, VK_TUP_COPY): the copy is recorded, so the frame is the picture without
+// the interface (vk_tup.c vk_tup_hudless_frame). The pass reopens in prepare_draw.
+static void tup_keep_bare(VkExec *ex) {
+    VkTupImage b = TU.bare;
+    TU.bare.image = VK_NULL_HANDLE;
+    if (ex->in_pass) vk_exec_pass_end(ex);
+    ex->dirty |= VK_EXEC_DIRTY_VIEWPORT | VK_EXEC_DIRTY_SCISSOR;
+    vk_tup_hudless_frame(ex->cb, b.image, b.format, b.w, b.h);
+}
+
 static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     if (ex->render_disabled) return 0;
+    if (TU.bare.image) tup_keep_bare(ex);
     cb_res(ex);
     dummies_init();
     if (ex->pass_noatt) {   // no attachment: the pass covers this draw's viewport or scissor, reopened when it needs more

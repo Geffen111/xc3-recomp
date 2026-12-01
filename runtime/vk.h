@@ -132,6 +132,7 @@ int vk_tup_result(VkTupImage *o);                // the image vk_tup_record wrot
 // Frame id's picture before the interface (RGBA8, GENERAL, w x h: the game resolution) while frame generation or HDR
 // runs.
 int vk_tup_hudless(uint64_t id, VkImage *img, uint32_t *w, uint32_t *h);
+void vk_tup_hudless_frame(VkCommandBuffer cb, VkImage img, VkFormat fmt, uint32_t w, uint32_t h);   // outside a pass
 
 // HDR output (vk_hdr.c).
 int vk_hdr_wanted(void);            // XC3_HDR, read at start: the swapchain is asked for in HDR10

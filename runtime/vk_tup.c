@@ -372,7 +372,9 @@ static struct FfxApiResource res(const Img *i, uint32_t fmt, uint32_t w, uint32_
 }
 
 // T.out (ow x oh, just written by the upscaler, GENERAL) copied into the ring slot of frame id.
-static void hudless_keep(VkCtx *c, VkCommandBuffer cb, uint64_t id, uint32_t ow, uint32_t oh) {
+// src (ow x oh, GENERAL) into the ring's image for frame id. src is R8G8B8A8 (UNORM or sRGB: the bits are copied, the
+// encode reads them as UNORM) or B8G8R8A8_UNORM (blitted, which puts the channels in RGBA order).
+static void hudless_keep(VkCtx *c, VkCommandBuffer cb, uint64_t id, VkImage src, VkFormat fmt, uint32_t ow, uint32_t oh) {
     if (HL.w != ow || HL.h != oh) {   // a new frame size: earlier presents may still read the old images
         vk_queue_lock();
         vkDeviceWaitIdle(c->device);
@@ -391,16 +393,24 @@ static void hudless_keep(VkCtx *c, VkCommandBuffer cb, uint64_t id, uint32_t ow,
     unsigned s = (unsigned)(id % HL_RING);
     const VkImageLayout G = VK_IMAGE_LAYOUT_GENERAL;
     const VkPipelineStageFlags2 ALL = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, XF = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    barrier(cb, T.out.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, XF,
+    barrier(cb, src, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, XF,
             VK_ACCESS_2_TRANSFER_READ_BIT);
     barrier(cb, HL.img[s].image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, G, ALL,
             VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    VkImageCopy cp = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {ow, oh, 1}};
-    vkCmdCopyImage(cb, T.out.image, G, HL.img[s].image, G, 1, &cp);
+    if (fmt == VK_FORMAT_B8G8R8A8_UNORM) {
+        VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                          .srcOffsets = {{0}, {(int32_t)ow, (int32_t)oh, 1}},
+                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                          .dstOffsets = {{0}, {(int32_t)ow, (int32_t)oh, 1}}};
+        vkCmdBlitImage(cb, src, G, HL.img[s].image, G, 1, &bl, VK_FILTER_NEAREST);
+    } else {
+        VkImageCopy cp = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {ow, oh, 1}};
+        vkCmdCopyImage(cb, src, G, HL.img[s].image, G, 1, &cp);
+    }
     barrier(cb, HL.img[s].image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL,
             VK_ACCESS_2_MEMORY_READ_BIT);
-    barrier(cb, T.out.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, XF, 0, ALL, 0);   // the next frame's writes wait for the read
+    barrier(cb, src, VK_IMAGE_ASPECT_COLOR_BIT, G, G, XF, 0, ALL, 0);   // the next frame's writes wait for the read
     HL.id[s] = id + 1;
 }
 
@@ -588,7 +598,7 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
     }
     // later passes that write the game's inputs wait for the input pass
     barrier(cb, f->color.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, 0, ALL, 0);
-    if (vk_fg_mode() != VK_FG_OFF || vk_hdr_active()) hudless_keep(c, cb, vk_fg_frame(), ow, oh);
+    if (vk_fg_mode() != VK_FG_OFF || vk_hdr_active()) hudless_keep(c, cb, vk_fg_frame(), T.out.image, VK_FORMAT_R8G8B8A8_UNORM, ow, oh);
     T.frames++;
     if (T.logged_mode != mode) {
         T.logged_mode = mode;
@@ -598,6 +608,22 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
                mode == VK_TUP_FSR3 && asked_sl ? " (DLSS and DLAA need Streamline, which only starts with the game)" : "");
     }
     return 1;
+}
+
+// Without our upscaler (XC3_UPSCALER fsr or bilinear, or a scene whose reconstruction it does not replace) the frame
+// right after the game's copy of its reconstruction into it (vk_exec_draw.c tup_draw, VK_TUP_COPY) is the picture
+// without the interface: HDR needs it to tell the interface from the scene, or it puts the whole picture at the
+// interface's white (issue #113). Kept for this frame unless the upscaler kept its own; outside a pass.
+void vk_tup_hudless_frame(VkCommandBuffer cb, VkImage img, VkFormat fmt, uint32_t w, uint32_t h) {
+    VkCtx *c = vk_ctx();
+    uint64_t id = vk_fg_frame();
+    if (!c || !img || !w || !h || HL.id[id % HL_RING] == id + 1) return;
+    if (fmt != VK_FORMAT_R8G8B8A8_UNORM && fmt != VK_FORMAT_R8G8B8A8_SRGB && fmt != VK_FORMAT_B8G8R8A8_UNORM) {
+        static int said;
+        if (!said++) rt_log("vk: the frame (format %d) is not kept as the picture without the HUD", (int)fmt);
+        return;
+    }
+    hudless_keep(c, cb, id, img, fmt, w, h);
 }
 
 int vk_tup_hudless(uint64_t id, VkImage *img, uint32_t *w, uint32_t *h) {
