@@ -812,28 +812,30 @@ static float ui_median(const float *v, int n) {
 // The title screen (#94) lays its logo right of the centre and its copyright and version on the right edge, so the
 // rules above send it to the right edge; pressing a button adds the menu's left pieces and it goes back to the centre.
 // The Area Map's zoom control and Current Location panel (#55) look the same to those rules, so the title layout is
-// recognised by name instead: a pane named UI_TITLE_PANE in the layout's file. The layout object (list entry - 0x20)
-// holds at +0x38 a pointer to a pointer into that file as loaded, an LAHD block (the same container as the menu/image
-// files), whose string table names the panes. Looked at once per node, when it would go to a side.
-#define UI_LAYOUT_FILE 0x18   // list entry - 0x20 + 0x38
+// recognised by name instead: a pane named UI_TITLE_PANE in the layout's file. Every title (the first playthrough's,
+// the one after the ending, Future Redeemed's) uses that layout. The layout object (list entry - 0x20) holds at +0x38
+// a pointer to a pointer into its file as loaded: an LAGP block (magic, version, then the header's size, 0x70), the
+// pointer just past that header. The block's string table names the panes. Looked at once per node, when it would go
+// to a side.
+#define UI_LAYOUT_FILE 0x18    // list entry - 0x20 + 0x38
 #define UI_TITLE_PANE "mc_TitleShortcut"
-#define UI_LAHD_BACK 0x20000  // how far before the pointer the file may start
-#define UI_LAHD_SPAN 0x20000  // how much of the file is searched
+#define UI_LAGP_BACK 0x10000   // how far before the pointer the file's header may start
+#define UI_LAGP_SPAN 0x20000   // how much of the file is searched
 static int ui_is_title(uint64_t node) {
     uint64_t at = node + UI_LAYOUT_FILE, q, r, base = 0;
     if (!plat_mem_readable(at, 8) || !(q = *(uint64_t *)(uintptr_t)at) || (q & 7) || !plat_mem_readable(q, 8)) return 0;
     r = *(uint64_t *)(uintptr_t)q & ~3ull;
-    if (r < UI_LAHD_BACK || !plat_mem_readable(r, 4)) return 0;
-    for (uint64_t a = r; a > r - UI_LAHD_BACK; a -= 4) {   // pages below r are checked as the search reaches them
+    if (r < UI_LAGP_BACK || !plat_mem_readable(r, 4)) return 0;
+    for (uint64_t a = r; a > r - UI_LAGP_BACK; a -= 4) {   // pages below r are checked as the search reaches them
         if ((a & 0xfff) == 0xffc && !plat_mem_readable(a & ~0xfffull, 0x1000)) break;
-        if (!memcmp((const void *)(uintptr_t)a, "LAHD", 4)) {
+        if (!memcmp((const void *)(uintptr_t)a, "LAGP", 4)) {
             base = a;
             break;
         }
     }
     if (!base) return 0;
     uint64_t end = base;
-    while (end < base + UI_LAHD_SPAN && plat_mem_readable(end & ~0xfffull, 0x1000)) end = (end & ~0xfffull) + 0x1000;
+    while (end < base + UI_LAGP_SPAN && plat_mem_readable(end & ~0xfffull, 0x1000)) end = (end & ~0xfffull) + 0x1000;
     const char *b = (const char *)(uintptr_t)base, *name = UI_TITLE_PANE;
     size_t n = end - base, len = strlen(name);
     for (size_t i = 0; i + len <= n; i++)
