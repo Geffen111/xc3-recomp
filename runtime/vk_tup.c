@@ -53,6 +53,7 @@
 #include "tup_cut_bloom_spv.h"
 #include "tup_cut_dof_spv.h"
 #include "tup_dither_spv.h"
+#include "tup_prep8_spv.h"
 #include "tup_prep_spv.h"
 #include "tup_taa_meta_spv.h"
 #include "tup_tonemap_spv.h"
@@ -119,7 +120,7 @@ static struct {
     PFN_vkCmdPushDescriptorSetKHR push;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
-    VkPipeline prep;
+    VkPipeline prep, prep8;
     VkDescriptorSetLayout taa_dsl;
     VkPipelineLayout taa_layout;
     VkPipeline taa_pipe;
@@ -130,7 +131,7 @@ static struct {
     VkPipelineLayout tm_layout, dith_layout;
     VkPipeline tm_pipe, dith_pipe;
     VkSampler sampler, lin_sampler;
-    Img color, depth, motion, reactive, out_fp16, out; // ours: render-size inputs (color FP16), output-size FP16 + RGBA8
+    Img color, color8, depth, motion, reactive, out_fp16, out; // render-size inputs (FP16 + RGBA8), output-size FP16 + RGBA8
     Img taa_meta, taa_mag;              // cutscene TAA bypass scratch (RGBA8 depth meta, R32F motion magnitude)
     uint32_t taa_w, taa_h;
     Img tm_fp16, tm_sdr;                // tonemap replacement scratch (unquantized FP16 + dithered RGBA8)
@@ -167,6 +168,7 @@ int vk_tup_dither_on(void) {
         int on = cfg_bool("XC3_DITHER");
         if (on != T.dither_on) {
             T.dither_on = on;
+            T.reset = 1;
             if (!on) T.tm_for_img = VK_NULL_HANDLE;
             rt_log("vk: anti-banding dithering: %s", on ? "on (FP16 tonemap + output TPDF-IGN)" : "off");
         }
@@ -328,6 +330,18 @@ static int init(VkCtx *c) {
     if (r != VK_SUCCESS) {
         rt_log("vk: temporal upscale off: its input pass could not be created");
         return 0;
+    }
+    VkShaderModuleCreateInfo mi8 = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof tup_prep8_spv,
+                                    .pCode = tup_prep8_spv};
+    VkShaderModule m8 = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(c->device, &mi8, NULL, &m8) == VK_SUCCESS) {
+        VkComputePipelineCreateInfo ci8 = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                           .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                     .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m8, .pName = "main"},
+                                           .layout = T.layout};
+        if (vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &ci8, NULL, &T.prep8) != VK_SUCCESS)
+            T.prep8 = VK_NULL_HANDLE;
+        vkDestroyShaderModule(c->device, m8, NULL);
     }
     // Cutscene HDR TAA bypass metadata pass (tup_taa_meta.comp): depth + motion -> RGBA8 meta + R32F magnitude.
     VkDescriptorSetLayoutBinding tb[4];
@@ -523,7 +537,7 @@ static void img_defer(Img *i) {
 
 static void ctx_free(VkCtx *c) {
     ffx_free();
-    img_free(c, &T.color), img_free(c, &T.depth), img_free(c, &T.motion), img_free(c, &T.reactive);
+    img_free(c, &T.color), img_free(c, &T.color8), img_free(c, &T.depth), img_free(c, &T.motion), img_free(c, &T.reactive);
     img_free(c, &T.out_fp16), img_free(c, &T.out);
     T.rw = T.rh = T.ow = T.oh = 0;
 }
@@ -569,7 +583,8 @@ static int ensure_images(VkCtx *c, uint32_t rw, uint32_t rh, uint32_t ow, uint32
     vkGetPhysicalDeviceFormatProperties(c->phys, VK_FORMAT_R8_UNORM, &rfp);
     VkImageUsageFlags r_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (rfp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) r_usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-    if (!img_make(c, &T.color, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh) || !img_make(c, &T.depth, VK_FORMAT_R32_SFLOAT, rw, rh) ||
+    if (!img_make(c, &T.color, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh) ||
+        !img_make(c, &T.color8, VK_FORMAT_R8G8B8A8_UNORM, rw, rh) || !img_make(c, &T.depth, VK_FORMAT_R32_SFLOAT, rw, rh) ||
         !img_make(c, &T.motion, VK_FORMAT_R16G16_SFLOAT, rw, rh) ||
         !img_make_usage(c, &T.reactive, VK_FORMAT_R8_UNORM, rw, rh, r_usage) ||
         !img_make(c, &T.out_fp16, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh) ||
@@ -735,7 +750,7 @@ static struct {
     uint64_t prep_ns, up_ns, dith_ns, fill_ns, frames;
 } TP_PROF = {.on = -1, .lock = PLAT_MUTEX_INIT};
 
-typedef struct { uint32_t base; int hdr; } TupPtRec;
+typedef struct { uint32_t base; uint8_t hdr, no_dith; } TupPtRec;
 
 static int tup_pt_on(VkCtx *c) {
     if (TP_PROF.on >= 0) return TP_PROF.on;
@@ -754,14 +769,18 @@ static void tup_pt_cb(void *arg) {
     TupPtRec *r = arg;
     VkCtx *c = vk_ctx();
     uint64_t t[5] = {0};
-    uint32_t cnt = r->hdr ? 3 : 5;
+    uint32_t cnt = r->hdr ? 3 : r->no_dith ? 4 : 5;
     if (TP_PROF.pool && vkGetQueryPoolResults(c->device, TP_PROF.pool, r->base, cnt, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         plat_mutex_lock(&TP_PROF.lock);
         if (t[1] >= t[0]) TP_PROF.prep_ns += (uint64_t)((double)(t[1] - t[0]) * TP_PROF.period);
         if (t[2] >= t[1]) TP_PROF.up_ns += (uint64_t)((double)(t[2] - t[1]) * TP_PROF.period);
         if (!r->hdr) {
-            if (t[3] >= t[2]) TP_PROF.dith_ns += (uint64_t)((double)(t[3] - t[2]) * TP_PROF.period);
-            if (t[4] >= t[3]) TP_PROF.fill_ns += (uint64_t)((double)(t[4] - t[3]) * TP_PROF.period);
+            if (r->no_dith) {
+                if (t[3] >= t[2]) TP_PROF.fill_ns += (uint64_t)((double)(t[3] - t[2]) * TP_PROF.period);
+            } else {
+                if (t[3] >= t[2]) TP_PROF.dith_ns += (uint64_t)((double)(t[3] - t[2]) * TP_PROF.period);
+                if (t[4] >= t[3]) TP_PROF.fill_ns += (uint64_t)((double)(t[4] - t[3]) * TP_PROF.period);
+            }
         }
         if (++TP_PROF.frames >= 120) {
             double f = (double)TP_PROF.frames * 1e6;
@@ -807,6 +826,9 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
     int use_fp16 = !f->hdr && T.tm_for_img != VK_NULL_HANDLE && f->color.image == T.tm_for_img &&
                    T.tm_for_w >= rw && T.tm_for_h >= rh && T.tm_fp16.view != VK_NULL_HANDLE;
     if (!f->hdr) T.tm_for_img = VK_NULL_HANDLE;
+    int fp16_io = f->hdr || use_fp16 || vk_tup_dither_on() || !T.prep8;
+    const Img *col_img = fp16_io ? &T.color : &T.color8;
+    const Img *out_img = fp16_io ? &T.out_fp16 : &T.out;
     unsigned s = T.slot++ % SLOTS;
     for (int k = 0; k < 3; k++)
         if (T.src_view[s][k]) vkDestroyImageView(c->device, T.src_view[s][k], NULL), T.src_view[s][k] = VK_NULL_HANDLE;
@@ -841,12 +863,12 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     barrier(cb, f->motion.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, CS,
             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    const Img *ours[3] = {&T.color, &T.depth, &T.motion};
+    const Img *ours[3] = {col_img, &T.depth, &T.motion};
     for (int k = 0; k < 3; k++)
         barrier(cb, ours[k]->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, G, ALL,
                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     VkDescriptorImageInfo ii[6] = {{T.sampler, use_fp16 ? T.tm_fp16.view : sv[0], G}, {T.sampler, sv[1], G}, {T.sampler, sv[2], G},
-                                   {VK_NULL_HANDLE, T.color.view, G}, {VK_NULL_HANDLE, T.depth.view, G},
+                                   {VK_NULL_HANDLE, col_img->view, G}, {VK_NULL_HANDLE, T.depth.view, G},
                                    {VK_NULL_HANDLE, T.motion.view, G}};
     VkWriteDescriptorSet w[6];
     for (uint32_t i = 0; i < 6; i++)
@@ -855,7 +877,7 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
                                       .descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
                                                               : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
     int32_t size[2] = {(int32_t)rw, (int32_t)rh};
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.prep);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, fp16_io ? T.prep : T.prep8);
     rec_push(T.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.layout, 0, 6, w);
     vkCmdPushConstants(cb, T.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof size, size);
     vkCmdDispatch(cb, (rw + 7) / 8, (rh + 7) / 8, 1);
@@ -875,7 +897,7 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
         barrier(cb, T.reactive.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, CS,
                 VK_ACCESS_2_SHADER_READ_BIT);
     }
-    barrier(cb, T.out_fp16.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, G, ALL,
+    barrier(cb, out_img->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, G, ALL,
             VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     if (pt_fence) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, TP_PROF.pool, pt_base + 1);
 
@@ -886,12 +908,13 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
     int sharp = cfg_int("XC3_SHARPNESS");
     if (sharp < 0) sharp = 0;
     if (sharp > 100) sharp = 100;
+    uint32_t ffx_col_fmt = fp16_io ? FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT : FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
     struct ffxDispatchDescUpscale d = {.header = {.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE}, .commandList = (void *)cb};
-    d.color = res(&T.color, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, T.rw, T.rh, 0);   // renderSize: the part in use
+    d.color = res(col_img, ffx_col_fmt, T.rw, T.rh, 0);   // renderSize: the part in use
     d.depth = res(&T.depth, FFX_API_SURFACE_FORMAT_R32_FLOAT, T.rw, T.rh, 0);
     d.motionVectors = res(&T.motion, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, T.rw, T.rh, 0);
     if (has_reactive) d.reactive = res(&T.reactive, FFX_API_SURFACE_FORMAT_R8_UNORM, T.rw, T.rh, 0);
-    d.output = res(&T.out_fp16, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, ow, oh, 1);
+    d.output = res(out_img, ffx_col_fmt, ow, oh, 1);
     d.jitterOffset.x = f->jitter[0], d.jitterOffset.y = f->jitter[1];
     d.motionVectorScale.x = (float)rw, d.motionVectorScale.y = (float)rh;
     d.renderSize.width = rw, d.renderSize.height = rh;
@@ -912,12 +935,12 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
         // test: our prepared colour, stretched, in place of FSR's output
         VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{0}, {(int32_t)rw, (int32_t)rh, 1}},
                           .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{0}, {(int32_t)ow, (int32_t)oh, 1}}};
-        barrier(cb, T.color.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, XF,
+        barrier(cb, col_img->image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, XF,
                 VK_ACCESS_2_TRANSFER_READ_BIT);
-        barrier(cb, T.out_fp16.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, XF,
+        barrier(cb, out_img->image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, XF,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        vkCmdBlitImage(cb, T.color.image, G, T.out_fp16.image, G, 1, &bl, VK_FILTER_LINEAR);
-        barrier(cb, T.out_fp16.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, CS,
+        vkCmdBlitImage(cb, col_img->image, G, out_img->image, G, 1, &bl, VK_FILTER_LINEAR);
+        barrier(cb, out_img->image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, CS,
                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     } else if (mode == VK_TUP_FSR3) {
         rec_drain();   // the input pass is in the command buffer before the DLL records into it
@@ -930,10 +953,11 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
     } else {
         const VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        VkSlImage ci = {T.color.image, T.color.view, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh, u, T.rw, T.rh},
+        VkFormat sl_fmt = fp16_io ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+        VkSlImage ci = {col_img->image, col_img->view, sl_fmt, rw, rh, u, T.rw, T.rh},
                   di = {T.depth.image, T.depth.view, VK_FORMAT_R32_SFLOAT, rw, rh, u, T.rw, T.rh},
                   mi = {T.motion.image, T.motion.view, VK_FORMAT_R16G16_SFLOAT, rw, rh, u, T.rw, T.rh},
-                  oi = {T.out_fp16.image, T.out_fp16.view, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, u, 0, 0};
+                  oi = {out_img->image, out_img->view, sl_fmt, ow, oh, u, 0, 0};
         rec_drain();   // as for FSR: Streamline records straight into the command buffer
         ok = dlss_tagged = vk_sl_evaluate(cb, vk_fg_frame(), &ci, &di, &mi, &oi, f->jitter, d.cameraNear,
                                           d.cameraFovAngleVertical, T.reset, mode == VK_TUP_DLAA, f->hdr);
@@ -962,7 +986,7 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
         if (has_reactive) barrier(cb, f->reactive.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, XF, 0, ALL, 0);
         if (pt_fence) {
             TupPtRec *pr = malloc(sizeof *pr);
-            if (pr) *pr = (TupPtRec){pt_base, 1}, vk_completion_add(pt_fence, tup_pt_cb, pr);
+            if (pr) *pr = (TupPtRec){pt_base, 1, 0}, vk_completion_add(pt_fence, tup_pt_cb, pr);
         }
         T.frames++;
         if (T.logged_mode != mode) {
@@ -971,31 +995,37 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
         }
         return 1;
     }
-    // Output-resolution FP16 -> RGBA8 quantization with TPDF-IGN dithering (or straight copy when XC3_DITHER=0).
-    barrier(cb, T.out_fp16.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, CS,
-            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    barrier(cb, T.out.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, G, ALL,
-            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    VkDescriptorImageInfo dii[2] = {{T.sampler, T.out_fp16.view, G}, {VK_NULL_HANDLE, T.out.view, G}};
-    VkWriteDescriptorSet dwd[2] = {
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii[0]},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &dii[1]},
-    };
-    struct { int32_t w, h; uint32_t frame, enable; } dpc = {
-        (int32_t)ow, (int32_t)oh, T.dither_frame, (uint32_t)(vk_tup_dither_on() != 0)};
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.dith_pipe);
-    rec_push(T.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.dith_layout, 0, 2, dwd);
-    vkCmdPushConstants(cb, T.dith_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dpc, &dpc);
-    vkCmdDispatch(cb, (ow + 7) / 8, (oh + 7) / 8, 1);
-    if (pt_fence) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, TP_PROF.pool, pt_base + 3);
+    VkPipelineStageFlags2 out_src_stage = ALL;
+    VkAccessFlags2 out_src_access = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    if (fp16_io) {
+        // Output-resolution FP16 -> RGBA8 quantization with TPDF-IGN dithering.
+        barrier(cb, T.out_fp16.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, CS,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        barrier(cb, T.out.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, G, ALL,
+                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        VkDescriptorImageInfo dii[2] = {{T.sampler, T.out_fp16.view, G}, {VK_NULL_HANDLE, T.out.view, G}};
+        VkWriteDescriptorSet dwd[2] = {
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii[0]},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &dii[1]},
+        };
+        struct { int32_t w, h; uint32_t frame, enable; } dpc = {
+            (int32_t)ow, (int32_t)oh, T.dither_frame, (uint32_t)(vk_tup_dither_on() != 0)};
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.dith_pipe);
+        rec_push(T.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.dith_layout, 0, 2, dwd);
+        vkCmdPushConstants(cb, T.dith_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dpc, &dpc);
+        vkCmdDispatch(cb, (ow + 7) / 8, (oh + 7) / 8, 1);
+        if (pt_fence) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, TP_PROF.pool, pt_base + 3);
+        out_src_stage = CS;
+        out_src_access = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    }
     if (f->own_out) {   // the caller brings T.out into the frame (vk_tup_result)
-        barrier(cb, T.out.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, ALL,
+        barrier(cb, T.out.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, out_src_stage, out_src_access, ALL,
                 VK_ACCESS_2_MEMORY_READ_BIT);
         game_out_fill(c, cb, &f->game_out, ow, oh);
     } else {
-        barrier(cb, T.out.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, XF,
+        barrier(cb, T.out.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, out_src_stage, out_src_access, XF,
                 VK_ACCESS_2_TRANSFER_READ_BIT);
         barrier(cb, f->out.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                 XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -1006,9 +1036,9 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     }
     if (pt_fence) {
-        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, TP_PROF.pool, pt_base + 4);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, TP_PROF.pool, pt_base + (fp16_io ? 4 : 3));
         TupPtRec *pr = malloc(sizeof *pr);
-        if (pr) *pr = (TupPtRec){pt_base, 0}, vk_completion_add(pt_fence, tup_pt_cb, pr);
+        if (pr) *pr = (TupPtRec){pt_base, 0, (uint8_t)!fp16_io}, vk_completion_add(pt_fence, tup_pt_cb, pr);
     }
     // later passes that write the game's inputs wait for the input pass
     if (!use_fp16) barrier(cb, f->color.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, 0, ALL, 0);
@@ -1038,16 +1068,22 @@ int vk_tup_result(VkTupImage *o) {
     return 1;
 }
 
-// src into dst, stretched with a linear filter when the sizes differ.
+// src into dst: exact 1:1 copy when sizes and formats match, linear blit otherwise.
 void vk_tup_copy(VkCommandBuffer cb, const VkTupImage *src, const VkTupImage *dst) {
     const VkImageLayout G = VK_IMAGE_LAYOUT_GENERAL;
     const VkPipelineStageFlags2 ALL = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, XF = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     const VkAccessFlags2 RW = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     barrier(cb, src->image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, XF, VK_ACCESS_2_TRANSFER_READ_BIT);
     barrier(cb, dst->image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, RW, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{0}, {(int32_t)src->w, (int32_t)src->h, 1}},
-                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{0}, {(int32_t)dst->w, (int32_t)dst->h, 1}}};
-    vkCmdBlitImage(cb, src->image, G, dst->image, G, 1, &bl, VK_FILTER_LINEAR);
+    if (src->w == dst->w && src->h == dst->h && src->format == dst->format) {
+        VkImageCopy cp = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {src->w, src->h, 1}};
+        vkCmdCopyImage(cb, src->image, G, dst->image, G, 1, &cp);
+    } else {
+        VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{0}, {(int32_t)src->w, (int32_t)src->h, 1}},
+                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{0}, {(int32_t)dst->w, (int32_t)dst->h, 1}}};
+        vkCmdBlitImage(cb, src->image, G, dst->image, G, 1, &bl, VK_FILTER_LINEAR);
+    }
     barrier(cb, dst->image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL, RW);
     barrier(cb, src->image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, XF, VK_ACCESS_2_TRANSFER_READ_BIT, ALL, RW);
 }
@@ -1435,6 +1471,7 @@ void vk_tup_release(void) {
     if (T.taa_pipe) vkDestroyPipeline(c->device, T.taa_pipe, NULL);
     if (T.taa_layout) vkDestroyPipelineLayout(c->device, T.taa_layout, NULL);
     if (T.taa_dsl) vkDestroyDescriptorSetLayout(c->device, T.taa_dsl, NULL);
+    if (T.prep8) vkDestroyPipeline(c->device, T.prep8, NULL);
     if (T.prep) vkDestroyPipeline(c->device, T.prep, NULL);
     if (T.lin_sampler) vkDestroySampler(c->device, T.lin_sampler, NULL);
     if (T.sampler) vkDestroySampler(c->device, T.sampler, NULL);
