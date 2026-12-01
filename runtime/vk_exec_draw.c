@@ -2526,6 +2526,51 @@ static void scene_widen(VkExec *ex) {
     if (!said++) rt_log("vk: scaled scene: a draw of %gx%g into the %ux%u frame is stretched over it", w, h, out[0], out[1]);
 }
 
+// Cutscene / scene-load auto-exposure reset fix (fragment shader a6f2d5fcd9ab96b8, identified by its GPU- and
+// translator-independent gfx_shader_input_id): on camera cuts and after loading screens, XC3 resets both ping-ponged
+// 1x1 R16F exposure targets with init_exp = fp_c3[8].w (typically 0.25) without clamping to [min_exp, max_exp] =
+// fp_c3[8].yz, whereas the end-of-frame adaptation shader clamps to [min_exp, max_exp] (e.g. [0.6, 0.6] at night).
+// Deferred point lighting reads the unclamped 0.25 for 2 frames while tonemap divides by 0.6, leaving campfire and
+// point lights ~2.4x too dim until frame 3 pops them back up. Clamp init_exp to [min_exp, max_exp] via clear.
+static int cut_exposure_fix(VkExec *ex, const GfxShader *fs) {
+    static const uint8_t EXP_RESET_IID[2][32] = {
+        {0xf5, 0x7b, 0x7a, 0x74, 0xe9, 0x8c, 0xe0, 0xd5, 0xbc, 0x16, 0x8f, 0xea, 0x0f, 0x36, 0x44, 0x3c,
+         0xbb, 0x85, 0xf3, 0x9a, 0x01, 0xb4, 0xe4, 0xb8, 0x32, 0x91, 0xbe, 0x91, 0x45, 0x54, 0x8e, 0x76},
+        {0x00, 0xdd, 0xa5, 0xb8, 0x6b, 0x01, 0x52, 0xfe, 0x2a, 0x5b, 0x6c, 0x33, 0xac, 0x43, 0x6e, 0x06,
+         0xa0, 0x32, 0x4d, 0xae, 0x0d, 0x13, 0x35, 0xb2, 0x40, 0x99, 0xe9, 0x13, 0x9b, 0x94, 0x11, 0x14},
+    };
+    const uint8_t *iid = gfx_shader_input_id(fs);
+    if (!iid || (iid[0] != 0xf5 && iid[0] != 0x00)) return 0;
+    if (memcmp(iid, EXP_RESET_IID[0], 32) != 0 && memcmp(iid, EXP_RESET_IID[1], 32) != 0) return 0;
+    if (!ex->in_pass || ex->pass_ncolor != 2 || ex->depth.image || (ex->pipe.color.blend_en & 3)) return 0;
+    if (!ex->color[0].image || !ex->color[0].img || !ex->color[1].image || !ex->color[1].img ||
+        ex->color[0].img->format != VK_FORMAT_R16_SFLOAT || ex->color[1].img->format != VK_FORMAT_R16_SFLOAT ||
+        ex->color[0].width != 1 || ex->color[0].height != 1 || ex->color[1].width != 1 || ex->color[1].height != 1 ||
+        ex->color[0].level != 0 || ex->color[1].level != 0)
+        return 0;
+    float c3_8[4];
+    if (!ubo_peek(ex, NVN_STAGE_FS, 3, 128, c3_8, sizeof c3_8)) return 0;
+    if (!(c3_8[0] > 0.01f && c3_8[0] < 1000.0f && c3_8[1] > 0.0f && c3_8[2] >= c3_8[1] && c3_8[2] < 100.0f)) return 0;
+    float e = isnan(c3_8[3]) ? 1.0f : c3_8[3];
+    float clamped = e < c3_8[1] ? c3_8[1] : (e > c3_8[2] ? c3_8[2] : e);
+    if (clamped == e) return 0;
+    VkClearAttachment ca[2] = {
+        {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
+         .clearValue = {.color = {.float32 = {clamped / c3_8[0], 0.0f, 0.0f, 1.0f}}}},
+        {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 1,
+         .clearValue = {.color = {.float32 = {clamped, 0.0f, 0.0f, 1.0f}}}},
+    };
+    VkClearRect cr = {.rect = {{0, 0}, {1, 1}}, .baseArrayLayer = 0, .layerCount = 1};
+    vkCmdClearAttachments(ex->cb, 2, ca, 1, &cr);
+    ex->fb_dirty |= 3u;
+    ex->recorded++;
+    static int exp_logged;
+    if (!exp_logged++)
+        rt_log("vk: cut-exposure fix: clamped reset exposure %.4f -> %.4f ([%.4f, %.4f], mul %.3f, fs %016llx)", e,
+               clamped, c3_8[1], c3_8[2], c3_8[0], (unsigned long long)gfx_shader_spirv_fnv(fs));
+    return 1;
+}
+
 static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     if (ex->render_disabled) return 0;
     cb_res(ex);
@@ -2586,6 +2631,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     }
     if (!vs || (has_fs && !fs) || (has_gs && !gs)) return 0;
     if (fs && tup_draw(ex, fs)) return 0;
+    if (fs && cut_exposure_fix(ex, fs)) return 0;
     if (fs && TU.fix.image) tup_fixup_sampled(ex, fs);
     uint32_t fbl = feedback_prepare(ex, fs);
     VkPipeState s = ex->pipe;
