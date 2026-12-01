@@ -1,0 +1,113 @@
+#version 450
+// CMAA2 Pass 1: perceptual edge detection with local contrast adaptation, output copy, head clear,
+// and shape-candidate list emission with automatic indirect dispatch group counting.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D u_dst;
+layout(set = 0, binding = 2, r8ui) uniform writeonly uimage2D u_edges;
+layout(set = 0, binding = 3, r32ui) uniform writeonly uimage2D u_head;
+
+layout(std430, set = 0, binding = 4) buffer Ctrl {
+    uint proc_gx, proc_gy, proc_gz, shape_count;
+    uint apply_gx, apply_gy, apply_gz, blend_count;
+    uint head_count;
+} ctrl;
+
+layout(std430, set = 0, binding = 5) writeonly buffer ShapeList {
+    uint shapes[];
+};
+
+layout(push_constant) uniform PC {
+    int w, h;
+    uint max_shapes;
+    float edge_thresh;
+} pc;
+
+// 20x20 color tile covering group_origin + [-2, +17] in X and Y.
+shared vec3 s_col[20][20];
+// 17x17 right/bottom edge bits covering group_origin + [-1, +15] in X and Y.
+shared uint s_rb[17][17];
+
+float edge_diff(vec3 a, vec3 b) {
+    vec3 d = abs(a - b);
+    // Rec.601 luma difference plus half max-channel delta so isoluminant anime color borders are caught too.
+    return max(dot(d, vec3(0.299, 0.587, 0.114)), 0.5 * max(d.r, max(d.g, d.b)));
+}
+
+vec3 fetch_clamped(ivec2 p) {
+    return texelFetch(u_src, clamp(p, ivec2(0), ivec2(pc.w - 1, pc.h - 1)), 0).rgb;
+}
+
+uint calc_rb(int sx, int sy) {
+    const float LCA = 0.15;
+    vec3 c  = s_col[sy][sx];
+    vec3 l  = s_col[sy][sx - 1];
+    vec3 r  = s_col[sy][sx + 1];
+    vec3 rr = s_col[sy][sx + 2];
+    vec3 t  = s_col[sy - 1][sx];
+    vec3 tr = s_col[sy - 1][sx + 1];
+    vec3 b  = s_col[sy + 1][sx];
+    vec3 br = s_col[sy + 1][sx + 1];
+    vec3 bl = s_col[sy + 1][sx - 1];
+    vec3 bb = s_col[sy + 2][sx];
+
+    float eR = edge_diff(c, r);
+    float eB = edge_diff(c, b);
+    float eL = edge_diff(c, l);
+    float eT = edge_diff(c, t);
+
+    float max_nb_R = max(max(eL, edge_diff(r, rr)), max(edge_diff(t, tr), edge_diff(b, br)));
+    float max_nb_B = max(max(eT, edge_diff(b, bb)), max(edge_diff(l, bl), edge_diff(r, br)));
+
+    uint bitR = (eR - max_nb_R * LCA > pc.edge_thresh) ? 1u : 0u;
+    uint bitB = (eB - max_nb_B * LCA > pc.edge_thresh) ? 2u : 0u;
+    return bitR | bitB;
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u) {
+        ctrl.proc_gy = 1u;
+        ctrl.proc_gz = 1u;
+        ctrl.apply_gy = 1u;
+        ctrl.apply_gz = 1u;
+    }
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+
+    s_col[ly][lx] = fetch_clamped(origin + ivec2(lx - 2, ly - 2));
+    if (lx < 4) s_col[ly][lx + 16] = fetch_clamped(origin + ivec2(lx + 14, ly - 2));
+    if (ly < 4) s_col[ly + 16][lx] = fetch_clamped(origin + ivec2(lx - 2, ly + 14));
+    if (lx < 4 && ly < 4) s_col[ly + 16][lx + 16] = fetch_clamped(origin + ivec2(lx + 14, ly + 14));
+    barrier();
+
+    s_rb[ly][lx] = calc_rb(lx + 1, ly + 1);
+    if (lx == 0) s_rb[ly][16] = calc_rb(17, ly + 1);
+    if (ly == 0) s_rb[16][lx] = calc_rb(lx + 1, 17);
+    if (lx == 0 && ly == 0) s_rb[16][16] = calc_rb(17, 17);
+    barrier();
+
+    ivec2 p = origin + ivec2(lx, ly);
+    if (p.x >= pc.w || p.y >= pc.h) return;
+
+    uint c_rb = s_rb[ly + 1][lx + 1];
+    uint right  = c_rb & 1u;
+    uint bottom = (c_rb >> 1u) & 1u;
+    uint left   = s_rb[ly + 1][lx] & 1u;
+    uint top    = (s_rb[ly][lx + 1] >> 1u) & 1u;
+    uint edges  = right | (bottom << 1u) | (left << 2u) | (top << 3u);
+
+    imageStore(u_dst, p, vec4(s_col[ly + 2][lx + 2], 1.0));
+    imageStore(u_edges, p, uvec4(edges, 0u, 0u, 0u));
+    imageStore(u_head, p, uvec4(0xffffffffu, 0u, 0u, 0u));
+
+    bool is_cand = ((edges & 0x5u) != 0u) && ((edges & 0xAu) != 0u);
+    if (is_cand && p.x >= 1 && p.y >= 1 && p.x < pc.w - 1 && p.y < pc.h - 1) {
+        uint idx = atomicAdd(ctrl.shape_count, 1u);
+        if (idx < pc.max_shapes) {
+            shapes[idx] = (uint(p.x) << 16u) | uint(p.y);
+            if ((idx & 63u) == 0u) atomicAdd(ctrl.proc_gx, 1u);
+        }
+    }
+}

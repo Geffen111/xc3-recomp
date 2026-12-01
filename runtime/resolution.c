@@ -101,6 +101,8 @@ static void scene_scale(void) {
     if (up && !strcmp(up, "dlaa")) {
         if (R.scale && R.scale < 100) rt_log("resolution: upscaler = dlaa draws the scene whole; render_scale %d %% left out", R.scale);
         R.scale = 100;
+    } else if (up && !strcmp(up, "cmaa2")) {
+        if (R.scale == 0 || R.scale >= 100) R.scale = 100;
     } else if (R.scale >= 100) {
         R.scale = 0;
     }

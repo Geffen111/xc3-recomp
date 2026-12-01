@@ -105,7 +105,7 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
                   VkImage dst, int dx, int dy, uint32_t dw, uint32_t dh);
 void vk_fsr_release(void);   // before the device goes away
 // Temporal upscaling in place of the game's scaled-scene reconstruction (vk_tup.c).
-enum { VK_TUP_OFF, VK_TUP_FSR3, VK_TUP_DLSS, VK_TUP_DLAA };
+enum { VK_TUP_OFF, VK_TUP_FSR3, VK_TUP_DLSS, VK_TUP_DLAA, VK_TUP_CMAA2 };
 // VK_TUP_COPY: the game's copy of the reconstruction's output towards the frame (not skipped).
 enum { VK_TUP_NONE, VK_TUP_FIRST, VK_TUP_MID1, VK_TUP_MID2, VK_TUP_MID3, VK_TUP_LAST, VK_TUP_COPY, VK_TUP_ROLES };
 typedef struct {
