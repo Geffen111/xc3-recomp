@@ -141,7 +141,7 @@ static struct {
     VkImageView src_view[SLOTS][3];     // the game images' views each slot's last frame read
     VkImageView taa_view[SLOTS][2];     // cutscene TAA bypass depth + motion views
     VkImageView dof_view[SLOTS][3];     // cutscene DoF composite meta + bokeh + near_coc views
-    VkImageView bloom_view[SLOTS];      // cutscene Bloom composite bloom view
+    VkImageView bloom_view[SLOTS][2];   // cutscene Bloom (+ optional glare) views
     VkImageView tm_view[SLOTS][3];      // tonemap replacement hdr + 3D LUT + exposure views
     unsigned slot, taa_slot, dof_slot, bloom_slot, tm_slot;
     uint32_t dither_frame;
@@ -461,16 +461,18 @@ static int init(VkCtx *c) {
         vkDestroyShaderModule(c->device, dofm, NULL);
     }
 
-    // Cutscene output-resolution Bloom additive composite (tup_cut_bloom.comp): bloom_in + hdr_inout.
-    VkDescriptorSetLayoutBinding blb[2] = {
+    // Cutscene output-resolution Bloom (+ optional Glare) additive composite (tup_cut_bloom.comp).
+    VkDescriptorSetLayoutBinding blb[3] = {
         {.binding = 0, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER},
         {.binding = 1, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+        {.binding = 2, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER},
     };
     VkDescriptorSetLayoutCreateInfo bldci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                              .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
-                                             .bindingCount = 2, .pBindings = blb};
+                                             .bindingCount = 3, .pBindings = blb};
     VkPushConstantRange blpr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
     VkPipelineLayoutCreateInfo blli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                        .pSetLayouts = &T.bloom_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &blpr};
@@ -1321,32 +1323,46 @@ int vk_tup_cut_dof(VkCommandBuffer cb, const VkTupCutDof *d) {
     return 1;
 }
 
-int vk_tup_cut_bloom(VkCommandBuffer cb, const VkTupImage *bloom_in, float scale) {
+int vk_tup_cut_bloom(VkCommandBuffer cb, const VkTupImage *bloom_in, const VkTupImage *glare_in, float scale) {
     VkCtx *c = vk_ctx();
     if (!T.ok || !T.bloom_pipe || !T.lin_sampler || !T.out_fp16.image || !T.ow || !T.oh || !bloom_in || !bloom_in->image)
         return 0;
     unsigned s = T.bloom_slot++ % SLOTS;
-    if (T.bloom_view[s]) vkDestroyImageView(c->device, T.bloom_view[s], NULL), T.bloom_view[s] = VK_NULL_HANDLE;
-    T.bloom_view[s] = src_view(c, bloom_in, bloom_in->format, VK_IMAGE_ASPECT_COLOR_BIT);
-    if (!T.bloom_view[s]) return 0;
+    for (int k = 0; k < 2; k++)
+        if (T.bloom_view[s][k]) vkDestroyImageView(c->device, T.bloom_view[s][k], NULL), T.bloom_view[s][k] = VK_NULL_HANDLE;
+    T.bloom_view[s][0] = src_view(c, bloom_in, bloom_in->format, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (!T.bloom_view[s][0]) return 0;
+    int has_glare = glare_in && glare_in->image != VK_NULL_HANDLE;
+    if (has_glare) {
+        T.bloom_view[s][1] = src_view(c, glare_in, glare_in->format, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (!T.bloom_view[s][1]) return 0;
+    }
 
     const VkImageLayout G = VK_IMAGE_LAYOUT_GENERAL;
     const VkPipelineStageFlags2 ALL = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     barrier(cb, bloom_in->image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, CS,
             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    if (has_glare)
+        barrier(cb, glare_in->image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, CS,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     barrier(cb, T.out_fp16.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, CS,
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
-    VkDescriptorImageInfo ii[2] = {{T.lin_sampler, T.bloom_view[s], G}, {VK_NULL_HANDLE, T.out_fp16.view, G}};
-    VkWriteDescriptorSet wd[2] = {
+    VkDescriptorImageInfo ii[3] = {{T.lin_sampler, T.bloom_view[s][0], G},
+                                   {VK_NULL_HANDLE, T.out_fp16.view, G},
+                                   {T.lin_sampler, has_glare ? T.bloom_view[s][1] : T.bloom_view[s][0], G}};
+    VkWriteDescriptorSet wd[3] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[0]},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &ii[1]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[2]},
     };
-    struct { int32_t w, h; float scale, pad; } pc = {(int32_t)T.ow, (int32_t)T.oh, scale, 0.0f};
+    struct { int32_t w, h; float scale, glare_scale; } pc = {
+        (int32_t)T.ow, (int32_t)T.oh, scale, has_glare ? 1.0f : 0.0f};
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.bloom_pipe);
-    rec_push(T.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.bloom_layout, 0, 2, wd);
+    rec_push(T.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.bloom_layout, 0, 3, wd);
     vkCmdPushConstants(cb, T.bloom_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(cb, (T.ow + 7) / 8, (T.oh + 7) / 8, 1);
 
@@ -1354,6 +1370,7 @@ int vk_tup_cut_bloom(VkCommandBuffer cb, const VkTupImage *bloom_in, float scale
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     barrier(cb, bloom_in->image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, 0, ALL, 0);
+    if (has_glare) barrier(cb, glare_in->image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, 0, ALL, 0);
     return 1;
 }
 
@@ -1448,7 +1465,8 @@ void vk_tup_release(void) {
             if (T.taa_view[s][k]) vkDestroyImageView(c->device, T.taa_view[s][k], NULL);
         for (int k = 0; k < 3; k++)
             if (T.dof_view[s][k]) vkDestroyImageView(c->device, T.dof_view[s][k], NULL);
-        if (T.bloom_view[s]) vkDestroyImageView(c->device, T.bloom_view[s], NULL);
+        for (int k = 0; k < 2; k++)
+            if (T.bloom_view[s][k]) vkDestroyImageView(c->device, T.bloom_view[s][k], NULL);
         for (int k = 0; k < 3; k++)
             if (T.tm_view[s][k]) vkDestroyImageView(c->device, T.tm_view[s][k], NULL);
     }

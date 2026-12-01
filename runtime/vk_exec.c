@@ -213,6 +213,7 @@ WEAK void vk_exec_op_xfer(VkExec *ex, uint32_t op, const void *payload) {
 }
 
 WEAK void vk_exec_tup_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h) { (void)img, (void)fmt, (void)w, (void)h; }
+WEAK void vk_exec_exp_cleared(VkImage img) { (void)img; }
 WEAK int vk_exec_tup_read(VkExec *ex, VkImage img, uint32_t w, uint32_t h, VkFormat fmt) {
     (void)ex, (void)img, (void)w, (void)h, (void)fmt;
     return 0;
@@ -843,6 +844,8 @@ static void clear_color(VkExec *ex, const p_clear_color *c) {
         return;
     }
     const VkExecTarget *t = &ex->color[i];
+    if (t->img && t->img->format == VK_FORMAT_R16_SFLOAT && t->width == 1 && t->height == 1)
+        vk_exec_exp_cleared(t->image);
     VkClearColorValue cv;
     memcpy(cv.float32, c->rgba, sizeof cv.float32);   // integer targets: the payload's bits as the front end stored them
     if (whole_target(ex, t)) {

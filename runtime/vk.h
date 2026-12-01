@@ -150,7 +150,7 @@ int vk_tup_role(const GfxShader *fs);            // VK_TUP_FIRST..LAST for the g
 int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f);   // outside a pass; 0 = nothing recorded
 int vk_tup_taa_bypass(VkCommandBuffer cb, const VkTupTaaBypass *b);   // outside a pass; 0 = nothing recorded
 int vk_tup_cut_dof(VkCommandBuffer cb, const VkTupCutDof *d);         // outside a pass; blends DoF onto out_fp16
-int vk_tup_cut_bloom(VkCommandBuffer cb, const VkTupImage *bloom_in, float scale);   // outside a pass; adds bloom onto out_fp16
+int vk_tup_cut_bloom(VkCommandBuffer cb, const VkTupImage *bloom_in, const VkTupImage *glare_in, float scale); // adds bloom (+ optional glare) onto out_fp16
 int vk_tup_cut_tonemap(VkCommandBuffer cb, const VkTupTonemap *m);    // outside a pass; tonemaps out_fp16 -> T.out
 int vk_tup_cut_present(VkCommandBuffer cb, const VkTupImage *dst);    // outside a pass; copies T.out -> dst + hudless
 int vk_tup_tonemap(VkCommandBuffer cb, const VkTupTonemap *m);        // outside a pass; 0 = nothing recorded
