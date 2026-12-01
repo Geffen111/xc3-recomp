@@ -2360,12 +2360,31 @@ static void scene_widen(VkExec *ex) {
     if (!said++) rt_log("vk: scaled scene: a draw of %gx%g into the %ux%u frame is stretched over it", w, h, out[0], out[1]);
 }
 
-// Cutscene / scene-load auto-exposure reset fix (fragment shader a6f2d5fcd9ab96b8, identified by its GPU- and
-// translator-independent gfx_shader_input_id): on camera cuts and after loading screens, XC3 resets both ping-ponged
-// 1x1 R16F exposure targets with init_exp = fp_c3[8].w (typically 0.25) without clamping to [min_exp, max_exp] =
-// fp_c3[8].yz, whereas the end-of-frame adaptation shader clamps to [min_exp, max_exp] (e.g. [0.6, 0.6] at night).
-// Deferred point lighting reads the unclamped 0.25 for 2 frames while tonemap divides by 0.6, leaving campfire and
-// point lights ~2.4x too dim until frame 3 pops them back up. Clamp init_exp to [min_exp, max_exp] via clear.
+// Cutscene / scene-load auto-exposure reset fix: on camera cuts and after loading screens, XC3 runs the reset shader
+// (EXP_RESET_IID, ntex 0) before deferred lighting on TWO consecutive frames, writing init_exp = fp_c3[8].w into the
+// ping-ponged 1x1 R16F exposure targets while end-of-frame instant measurement (ntex 1) measures real scene luminance
+// clamped to [min_exp, max_exp] before tonemap. That causes two 2-frame deferred point-light pop bugs:
+//  1. Unclamped init_exp (e.g. 0.25 at night when [min, max] = [0.6, 0.6]): deferred point lights are ~2.4x too dim.
+//  2. Redundant midpoint reset in unlocked auto-exposure scenes (min < max, e.g. [0.6, 1.0] with init_exp = 0.8):
+//     on in-scene camera cuts (Frame 1) and after Frame 1's instant measurement (Frame 2), XC3 overwrites the live
+//     measured exposure in the target slot with the arbitrary midpoint 0.8, making character fill/point lights dim or
+//     bright for 2 frames before popping on Frame 3.
+// Track the two ping-ponged 1x1 R16F target pairs written by measurement/adaptation (ntex 1/2): skip redundant resets
+// when the target pair already holds a freshly measured in-range unlocked exposure, and clamp out-of-range init_exp.
+typedef struct {
+    VkImage img0, img1;
+    uint64_t frame;
+    float mul, min_e, max_e;
+    int instant;
+} ExpHist;
+static ExpHist exp_hist[2];
+
+void vk_exec_exp_cleared(VkImage img) {
+    if (!img) return;
+    for (int i = 0; i < 2; i++)
+        if (exp_hist[i].img0 == img || exp_hist[i].img1 == img) exp_hist[i].img0 = exp_hist[i].img1 = VK_NULL_HANDLE;
+}
+
 static int cut_exposure_fix(VkExec *ex, const GfxShader *fs) {
     static const uint8_t EXP_RESET_IID[2][32] = {
         {0xf5, 0x7b, 0x7a, 0x74, 0xe9, 0x8c, 0xe0, 0xd5, 0xbc, 0x16, 0x8f, 0xea, 0x0f, 0x36, 0x44, 0x3c,
@@ -2373,9 +2392,6 @@ static int cut_exposure_fix(VkExec *ex, const GfxShader *fs) {
         {0x00, 0xdd, 0xa5, 0xb8, 0x6b, 0x01, 0x52, 0xfe, 0x2a, 0x5b, 0x6c, 0x33, 0xac, 0x43, 0x6e, 0x06,
          0xa0, 0x32, 0x4d, 0xae, 0x0d, 0x13, 0x35, 0xb2, 0x40, 0x99, 0xe9, 0x13, 0x9b, 0x94, 0x11, 0x14},
     };
-    const uint8_t *iid = gfx_shader_input_id(fs);
-    if (!iid || (iid[0] != 0xf5 && iid[0] != 0x00)) return 0;
-    if (memcmp(iid, EXP_RESET_IID[0], 32) != 0 && memcmp(iid, EXP_RESET_IID[1], 32) != 0) return 0;
     if (!ex->in_pass || ex->pass_ncolor != 2 || ex->depth.image || (ex->pipe.color.blend_en & 3)) return 0;
     if (!ex->color[0].image || !ex->color[0].img || !ex->color[1].image || !ex->color[1].img ||
         ex->color[0].img->format != VK_FORMAT_R16_SFLOAT || ex->color[1].img->format != VK_FORMAT_R16_SFLOAT ||
@@ -2385,8 +2401,45 @@ static int cut_exposure_fix(VkExec *ex, const GfxShader *fs) {
     float c3_8[4];
     if (!ubo_peek(ex, NVN_STAGE_FS, 3, 128, c3_8, sizeof c3_8)) return 0;
     if (!(c3_8[0] > 0.01f && c3_8[0] < 1000.0f && c3_8[1] > 0.0f && c3_8[2] >= c3_8[1] && c3_8[2] < 100.0f)) return 0;
+
+    VkImage img0 = ex->color[0].image, img1 = ex->color[1].image;
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+    const uint8_t *iid = gfx_shader_input_id(fs);
+    int is_reset = iid && (iid[0] == 0xf5 || iid[0] == 0x00) &&
+                   (memcmp(iid, EXP_RESET_IID[0], 32) == 0 || memcmp(iid, EXP_RESET_IID[1], 32) == 0);
+    if (!is_reset) {
+        const GfxShaderRes *tres = NULL;
+        int ntex = gfx_shader_resources(fs, GFX_RES_TEX, &tres);
+        if (ntex == 1 || ntex == 2) {
+            int slot = -1;
+            for (int i = 0; i < 2; i++)
+                if (exp_hist[i].img0 == img0 && exp_hist[i].img1 == img1) slot = i;
+            if (slot < 0) slot = exp_hist[0].frame <= exp_hist[1].frame ? 0 : 1;
+            exp_hist[slot] = (ExpHist){img0, img1, frame, c3_8[0], c3_8[1], c3_8[2], ntex == 1};
+        }
+        return 0;
+    }
+
     float e = isnan(c3_8[3]) ? 1.0f : c3_8[3];
     float clamped = e < c3_8[1] ? c3_8[1] : (e > c3_8[2] ? c3_8[2] : e);
+
+    // Preserve freshly measured exposure in unlocked auto-exposure scenes instead of resetting to the midpoint.
+    int hist_idx = -1;
+    for (int i = 0; i < 2; i++)
+        if (exp_hist[i].img0 == img0 && exp_hist[i].img1 == img1) hist_idx = i;
+    if (clamped == e && hist_idx >= 0) {
+        const ExpHist *h = &exp_hist[hist_idx];
+        if (frame >= h->frame && frame - h->frame <= 2 && fabsf(h->mul - c3_8[0]) < 0.01f &&
+            h->min_e < h->max_e && e >= h->min_e - 1e-4f && e <= h->max_e + 1e-4f) {
+            static int skip_logged;
+            if (!skip_logged++)
+                rt_log("vk: cut-exposure fix: preserved %s exposure (reset %.4f in [%.4f, %.4f], mul %.3f)",
+                       h->instant ? "instant" : "live", e, h->min_e, h->max_e, c3_8[0]);
+            return 1;
+        }
+    }
+
+    if (hist_idx >= 0) exp_hist[hist_idx].img0 = exp_hist[hist_idx].img1 = VK_NULL_HANDLE;
     if (clamped == e) return 0;
     VkClearAttachment ca[2] = {
         {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
