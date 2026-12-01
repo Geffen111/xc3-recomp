@@ -250,7 +250,29 @@ static int load_ffx(void) {
     }
     return load_ffx_syms(lib, path);
 #else
-    // Prefer a user-supplied native Linux build of AMD's FidelityFX SDK (libamd_fidelityfx_vk.so, issue #136).
+    // Prefer ffx-vk-linux (AMD FidelityFX SDK 2.x) when present because it supports both gameplay SDR and cutscene
+    // linear-HDR + auto-exposure; fall back to a native Linux libamd_fidelityfx_vk.so build (often SDR-only).
+    char dir[1024];
+    size_t dlen = (size_t)(slash - path);
+    if (dlen < sizeof dir) {
+        memcpy(dir, path, dlen);
+        dir[dlen] = 0;
+        strcpy(slash + 1, "libffx_vk_linux.so");
+        void *lib = plat_lib_open(path);
+        if (lib) {
+            int (*ffx_load)(const char *) = (int (*)(const char *))plat_lib_sym(lib, "ffxvkLoad");
+            if (!ffx_load || ffx_load(dir) != 0) {
+                const char *(*ffx_err)(void) = (const char *(*)(void))plat_lib_sym(lib, "ffxvkError");
+                rt_log("vk: FSR 3: %s failed to load DLLs from %s (%s); trying libamd_fidelityfx_vk.so", path, dir,
+                       ffx_load && ffx_err ? ffx_err() : "missing ffxvkLoad");
+                plat_lib_close(lib);
+            } else if (load_ffx_syms(lib, path)) {
+                T.ffx_v2 = 1;
+                rt_log("vk: FSR 3: loaded FidelityFX Vulkan upscaler via libffx_vk_linux.so");
+                return 1;
+            }
+        }
+    }
     strcpy(slash + 1, "libamd_fidelityfx_vk.so");
     void *lib = plat_lib_open(path);
     if (lib) {
@@ -260,32 +282,6 @@ static int load_ffx(void) {
         }
         return 0;
     }
-    // Optional, unbundled user-supplied ffx-vk-linux bridge loading AMD's FidelityFX SDK 2.x Vulkan DLLs from the same folder.
-    char dir[1024];
-    size_t dlen = (size_t)(slash - path);
-    if (dlen < sizeof dir) {
-        memcpy(dir, path, dlen);
-        dir[dlen] = 0;
-        strcpy(slash + 1, "libffx_vk_linux.so");
-        lib = plat_lib_open(path);
-        if (lib) {
-            int (*ffx_load)(const char *) = (int (*)(const char *))plat_lib_sym(lib, "ffxvkLoad");
-            if (!ffx_load || ffx_load(dir) != 0) {
-                const char *(*ffx_err)(void) = (const char *(*)(void))plat_lib_sym(lib, "ffxvkError");
-                rt_log("vk: FSR 3 off: %s failed to load DLLs from %s (%s)", path, dir,
-                       ffx_load && ffx_err ? ffx_err() : "missing ffxvkLoad");
-                plat_lib_close(lib);
-                return 0;
-            }
-            if (load_ffx_syms(lib, path)) {
-                T.ffx_v2 = 1;
-                rt_log("vk: FSR 3: loaded FidelityFX Vulkan upscaler via libffx_vk_linux.so");
-                return 1;
-            }
-            return 0;
-        }
-    }
-    strcpy(slash + 1, "libamd_fidelityfx_vk.so");
     rt_log("vk: FSR 3 off: %s is missing", path);
     return 0;
 #endif
@@ -803,7 +799,7 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
                            f->color.format == VK_FORMAT_R16G16B16A16_SFLOAT)
                         : (f->color.format == VK_FORMAT_R8G8B8A8_UNORM);
     if (!T.ok || !col_ok || (!f->own_out && !f->hdr && f->out.format != VK_FORMAT_R8G8B8A8_UNORM)) {
-        __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
+        if (!f->hdr) __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
         return 0;
     }
     uint32_t rw = f->color.w, rh = f->color.h, ow = f->out.w, oh = f->out.h;
@@ -815,11 +811,11 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
         rw = f->rw, rh = f->rh;
     }
     if (f->depth.w < rw || f->depth.h < rh || f->motion.w < rw || f->motion.h < rh || !ensure_images(c, rw, rh, ow, oh)) {
-        __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
+        if (!f->hdr) __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
         return 0;
     }
     if (mode == VK_TUP_FSR3 && !ensure_ffx_mode(c, f->hdr)) {
-        __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
+        if (!f->hdr) __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
         return 0;
     }
     if (mode != T.mode) T.reset = 1, T.mode = mode;   // the other upscaler's history is not this one's
@@ -837,7 +833,7 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
     sv[1] = src_view(c, &f->depth, f->depth.format, VK_IMAGE_ASPECT_DEPTH_BIT);
     sv[2] = src_view(c, &f->motion, f->motion.format, VK_IMAGE_ASPECT_COLOR_BIT);
     if ((!use_fp16 && !sv[0]) || !sv[1] || !sv[2]) {
-        __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
+        if (!f->hdr) __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
         return 0;
     }
 
@@ -973,7 +969,7 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
     }
     T.reset = 0;
     if (!ok) {
-        __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
+        if (!f->hdr) __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
         return 0;
     }
     if (pt_fence) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, TP_PROF.pool, pt_base + 2);

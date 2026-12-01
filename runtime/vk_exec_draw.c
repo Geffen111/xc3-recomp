@@ -2133,7 +2133,7 @@ static struct {
     float cam_p02, cam_p12, cam_p11, cam_p22, cam_p23;
     // Cutscene linear-HDR FSR/DLSS (prog 248/252) -> 1080p DoF (prog 198) -> Bloom (prog 408) -> Tonemap (prog 211)
     // -> final composite (prog 257/261)
-    int cut_armed;
+    int cut_armed, cut_failed;
     int cut_hdr_ready;        // 1: upscaler wrote output-res linear HDR into T.out_fp16 this frame
     int cut_out_ready;        // 1: 1080p tonemap wrote final SDR (with optional dither) into T.out this frame
     VkImage cut_hdr_img;      // t3 (R11G11B10F) post-TAA HDR feeding Exposure / DoF / Bloom / Tonemap
@@ -2308,7 +2308,7 @@ static int tup_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
     //      output resolution (1920x1080) and let XC3's own draw proceed.
     //   3. At Tonemap (prog 211 above): tonemap T.out_fp16 -> T.out at output resolution with optional TPDF-IGN dither.
     //   4. At Final Composite (prog 257/261): copy T.out directly into the frame target.
-    if (!role && !TU.captured && !TU.failed && vk_tup_mode() != VK_TUP_OFF) {
+    if (!role && !TU.captured && !TU.cut_failed && vk_tup_mode() != VK_TUP_OFF) {
         if (!TU.cut_armed && ex->pass_ncolor == 4 && !ex->depth.image && count <= 6 &&
             ex->color[0].image && ex->color[0].img && ex->color[1].image && ex->color[1].img &&
             ex->color[2].image && ex->color[2].img && ex->color[3].image && ex->color[3].img &&
@@ -2397,7 +2397,7 @@ static int tup_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
                     TU.cut_w = w, TU.cut_h = h;
                     ex->recorded++;
                 } else {
-                    TU.failed = 1;
+                    TU.cut_failed = 1;
                     rt_log("vk: temporal upscale off: cutscene linear-HDR upscaler did not record; the game's TAA from now on");
                 }
                 vk_exec_pass_begin(ex);
