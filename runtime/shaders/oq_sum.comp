@@ -1,0 +1,29 @@
+// Sums 64-bit occlusion query results copied into oq_buf (runtime/vk_exec_xfer.c) into a single running 64-bit
+// NVN_COUNTER_TYPE_SAMPLES_PASSED count. Uses uvec2 carry arithmetic so shaderInt64 is not required.
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer OqBuf {
+    uvec2 acc;      // running 64-bit count across reports without a reset (lo, hi)
+    uvec2 vals[];   // query pool results copied for the current segment
+};
+
+layout(push_constant) uniform Params {
+    uint count;     // number of entries in vals[] to sum
+    uint add_acc;   // non-zero: add to acc (cumulative report without intervening reset)
+    uint min_one;   // non-zero: clamp a zero total to 1 (ring overflow / lost slot)
+} pc;
+
+void main() {
+    uint lo = pc.add_acc != 0u ? acc.x : 0u;
+    uint hi = pc.add_acc != 0u ? acc.y : 0u;
+    for (uint i = 0u; i < pc.count; i++) {
+        uvec2 v = vals[i];
+        uint nlo = lo + v.x;
+        hi += v.y + (nlo < lo ? 1u : 0u);
+        lo = nlo;
+    }
+    if (pc.min_one != 0u && lo == 0u && hi == 0u) lo = 1u;
+    acc = uvec2(lo, hi);
+}

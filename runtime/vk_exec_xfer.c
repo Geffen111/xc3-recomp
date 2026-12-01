@@ -42,6 +42,7 @@
 #include "host.h"
 #include "nvn_api.h"
 #include "nvn_tex.h"
+#include "oq_sum_spv.h"
 #include "tex.h"
 #include "vk.h"
 #include "vk_exec.h"
@@ -154,7 +155,18 @@ static int oq_open = -1;                 // replay: the slot whose query is acti
 static uint32_t *oq_seg;                 // replay: slots closed since the last report or reset
 static uint32_t oq_nseg, oq_capseg;
 static int oq_lost;                      // replay: the segment missed a draw (ring full)
+static int oq_gpu_has_acc;               // replay: oq_buf[0] holds an earlier report's count since the last reset
 static uint64_t oq_count;                // completion thread: samples since the last reset
+// Device-local scratch for GPU-side summation (oq_sum.comp): offset 0 holds the 64-bit running accumulator, offset 8+
+// holds up to OQ_N copied 64-bit query results for multi-slot or cumulative (oq_keep) reports.
+static VkBuffer oq_buf;
+static VmaAllocation oq_alloc;
+static VkDescriptorSetLayout oq_dsl;
+static VkPipelineLayout oq_pl;
+static VkPipeline oq_pipe;
+static VkDescriptorPool oq_dp;
+static VkDescriptorSet oq_ds;
+static int oq_sum_state;                 // 0 not built, 1 ready, -1 failed
 
 typedef struct { uint64_t addr; int reset, lost; uint32_t n; uint32_t q[]; } OqSegment;
 
@@ -178,8 +190,56 @@ static int oq_ready(void) {
         return 0;
     }
     vkResetQueryPool(v->device, oq_pool, 0, OQ_N);
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                             .size = (VkDeviceSize)(1 + OQ_N) * 8,
+                             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                             .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    if (vmaCreateBuffer(v->vma, &bi, &ai, &oq_buf, &oq_alloc, NULL) != VK_SUCCESS) oq_buf = VK_NULL_HANDLE, oq_alloc = NULL;
     oq_flags = f2.features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
     oq_state = 1;
+    return 1;
+}
+
+static int oq_sum_ready(void) {
+    if (oq_sum_state) return oq_sum_state > 0;
+    oq_sum_state = -1;
+    if (!oq_buf) return 0;
+    VkDevice dev = vk_ctx()->device;
+    VkDescriptorSetLayoutBinding b = {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
+    VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                           .bindingCount = 1, .pBindings = &b};
+    if (vkCreateDescriptorSetLayout(dev, &dci, NULL, &oq_dsl) != VK_SUCCESS) return 0;
+    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
+    VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                     .pSetLayouts = &oq_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
+    if (vkCreatePipelineLayout(dev, &li, NULL, &oq_pl) != VK_SUCCESS) return 0;
+    VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                   .codeSize = sizeof oq_sum_spv, .pCode = oq_sum_spv};
+    VkShaderModule sm = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(dev, &mi, NULL, &sm) != VK_SUCCESS) return 0;
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main"},
+                                      .layout = oq_pl};
+    VkResult r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &oq_pipe);
+    vkDestroyShaderModule(dev, sm, NULL);
+    if (r != VK_SUCCESS) return 0;
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                      .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
+    if (vkCreateDescriptorPool(dev, &pci, NULL, &oq_dp) != VK_SUCCESS) return 0;
+    VkDescriptorSetAllocateInfo sai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                       .descriptorPool = oq_dp, .descriptorSetCount = 1, .pSetLayouts = &oq_dsl};
+    if (vkAllocateDescriptorSets(dev, &sai, &oq_ds) != VK_SUCCESS) return 0;
+    VkDescriptorBufferInfo dbi = {oq_buf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = oq_ds, .dstBinding = 0,
+                              .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                              .pBufferInfo = &dbi};
+    vkUpdateDescriptorSets(dev, 1, &w, 0, NULL);
+    oq_sum_state = 1;
     return 1;
 }
 
@@ -214,9 +274,19 @@ void vk_exec_oq_draw(VkExec *ex) {
 void vk_exec_oq_pass_end(VkExec *ex) { oq_close(ex); }
 
 void vk_exec_xfer_shutdown(void) {
-    if (oq_state > 0) vkDestroyQueryPool(vk_ctx()->device, oq_pool, NULL);
+    VkCtx *v = vk_ctx();
+    if (v && v->device) {
+        if (oq_pipe) vkDestroyPipeline(v->device, oq_pipe, NULL);
+        if (oq_pl) vkDestroyPipelineLayout(v->device, oq_pl, NULL);
+        if (oq_dsl) vkDestroyDescriptorSetLayout(v->device, oq_dsl, NULL);
+        if (oq_dp) vkDestroyDescriptorPool(v->device, oq_dp, NULL);
+        if (oq_buf) vmaDestroyBuffer(v->vma, oq_buf, oq_alloc);
+        if (oq_state > 0) vkDestroyQueryPool(v->device, oq_pool, NULL);
+    }
+    oq_pipe = VK_NULL_HANDLE, oq_pl = VK_NULL_HANDLE, oq_dsl = VK_NULL_HANDLE, oq_dp = VK_NULL_HANDLE, oq_ds = VK_NULL_HANDLE;
+    oq_buf = VK_NULL_HANDLE, oq_alloc = NULL, oq_sum_state = 0;
     oq_pool = VK_NULL_HANDLE, oq_state = 0, oq_next = 0, oq_counting = oq_reported = oq_keep = 0, oq_open = -1;
-    oq_nseg = 0, oq_lost = 0, oq_count = 0;
+    oq_nseg = 0, oq_lost = 0, oq_gpu_has_acc = 0, oq_count = 0;
     memset((void *)oq_busy, 0, sizeof oq_busy);
 }
 
@@ -269,13 +339,100 @@ static void oq_segment(VkExec *ex, uint64_t addr, int reset) {
 static void reset_counter(VkExec *ex, const p_reset_counter *p) {
     if (p->type != NVN_COUNTER_TYPE_SAMPLES_PASSED || !oq_ready()) return;
     oq_segment(ex, 0, 1);
-    oq_counting = 1, oq_reported = 0;
+    oq_counting = 1, oq_reported = 0, oq_gpu_has_acc = 0;
 }
 
-// A samples-passed report: the segment goes with it (addr 0: no CPU-visible memory) and counting stops until the next
-// reset, unless reports came without resets before.
-static void oq_report(VkExec *ex, uint64_t addr) {
-    oq_segment(ex, addr, 0);
+static void oq_buf_barrier(VkCommandBuffer cb, const VkBufferMemoryBarrier2 *b, uint32_t n) {
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = n,
+                           .pBufferMemoryBarriers = b};
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
+// A samples-passed report: write the exact 64-bit count on the GPU so shaders in the same submission that bind the
+// counter buffer as a UBO (XC3's volumetric clouds and atmospheric fog) see the current frame's result, then hand the
+// segment to the completion thread to reset the query slots and publish {counter, timestamp} to guest CPU memory.
+// Single-slot segments copy straight out of the query pool; multi-slot or cumulative (oq_keep) reports copy contiguous
+// runs into oq_buf and sum them in oq_sum.comp.
+static void oq_report(VkExec *ex, uint64_t addr, const VkMemSpan *dst) {
+    if (dst && (dst->offset & 7) == 0 && dst->avail >= 8) {
+        vk_exec_pass_end(ex);   // ends any active occlusion query (oq_close) and leaves the render pass
+        VkMemSpan d = *dst;
+        VK_MEM_PICK(d);
+        VkBufferMemoryBarrier2 pre[2];
+        uint32_t npre = 0;
+        pre[npre++] = (VkBufferMemoryBarrier2){
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = d.buffer, .offset = d.offset, .size = 8};
+        if (oq_buf) {
+            pre[npre++] = (VkBufferMemoryBarrier2){
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = oq_buf, .offset = 0, .size = VK_WHOLE_SIZE};
+        }
+        oq_buf_barrier(ex->cb, pre, npre);
+        if (!oq_gpu_has_acc && !oq_lost && oq_nseg == 1) {
+            vkCmdCopyQueryPoolResults(ex->cb, oq_pool, oq_seg[0], 1, d.buffer, d.offset, 8,
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            if (oq_buf)
+                vkCmdCopyQueryPoolResults(ex->cb, oq_pool, oq_seg[0], 1, oq_buf, 0, 8,
+                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        } else if (!oq_gpu_has_acc && !oq_lost && oq_nseg == 0) {
+            vkCmdFillBuffer(ex->cb, d.buffer, d.offset, 8, 0);
+            if (oq_buf) vkCmdFillBuffer(ex->cb, oq_buf, 0, 8, 0);
+        } else if (oq_sum_ready()) {
+            uint32_t count = oq_nseg < OQ_N ? oq_nseg : OQ_N;
+            for (uint32_t i = 0; i < count;) {
+                uint32_t j = i + 1;
+                while (j < count && oq_seg[j] == oq_seg[j - 1] + 1) j++;
+                vkCmdCopyQueryPoolResults(ex->cb, oq_pool, oq_seg[i], j - i, oq_buf, (VkDeviceSize)(1 + i) * 8, 8,
+                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                i = j;
+            }
+            VkBufferMemoryBarrier2 to_cs = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = oq_buf, .offset = 0, .size = VK_WHOLE_SIZE};
+            oq_buf_barrier(ex->cb, &to_cs, 1);
+            vkCmdBindPipeline(ex->cb, VK_PIPELINE_BIND_POINT_COMPUTE, oq_pipe);
+            vkCmdBindDescriptorSets(ex->cb, VK_PIPELINE_BIND_POINT_COMPUTE, oq_pl, 0, 1, &oq_ds, 0, NULL);
+            uint32_t pc[3] = {count, (uint32_t)oq_gpu_has_acc, (uint32_t)oq_lost};
+            vkCmdPushConstants(ex->cb, oq_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+            vkCmdDispatch(ex->cb, 1, 1, 1);
+            vk_exec_draw_new_cb();   // compute pipeline / descriptor bindings changed
+            VkBufferMemoryBarrier2 to_cp = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = oq_buf, .offset = 0, .size = 8};
+            oq_buf_barrier(ex->cb, &to_cp, 1);
+            VkBufferCopy bc = {0, d.offset, 8};
+            vkCmdCopyBuffer(ex->cb, oq_buf, d.buffer, 1, &bc);
+        } else {
+            vkCmdFillBuffer(ex->cb, d.buffer, d.offset, 4, 1);
+            vkCmdFillBuffer(ex->cb, d.buffer, d.offset + 4, 4, 0);
+        }
+        oq_gpu_has_acc = 1;
+        vk_mem_gpu_wrote(&d, 8);
+        ex->recorded++;   // later pass begins, dispatches, copies and mirror writebacks synchronize against this write
+        note_gpu_write(ex, addr, 8);
+    }
+    oq_segment(ex, (addr && !nvn_gpu_only(addr)) ? addr : 0, 0);
     if (oq_reported && !oq_keep) {
         oq_keep = 1;
         rt_log("vk: samples passed reported twice without a reset: counting every draw from now on");
@@ -293,15 +450,19 @@ static void signal_event(VkExec *ex, const p_signal_event *p) {
 
 static void report_counter(VkExec *ex, const p_report_counter *p) {
     int samples = p->type == NVN_COUNTER_TYPE_SAMPLES_PASSED && oq_ready();
-    if (nvn_gpu_only(p->addr)) {   // CPU-invisible pool: no host memory behind it
-        if (samples) oq_report(ex, 0);
-        return;
-    }
+    int gpu_only = nvn_gpu_only(p->addr);
     VkMemSpan m;
-    if (!vk_mem_resolve(p->addr, sizeof(NVNcounterData), &m))
+    int resolved = vk_mem_resolve(p->addr, sizeof(NVNcounterData), &m);
+    if (!resolved) {
+        if (gpu_only) {
+            if (samples) oq_report(ex, 0, NULL);
+            return;
+        }
         rt_fatal("vk: counter report at %#llx is in no memory pool", (unsigned long long)p->addr);
+    }
     vk_mem_count(m.cls, VK_MUSE_GPU_WRITE, sizeof(NVNcounterData));
-    if (samples) oq_report(ex, p->addr);
+    if (samples) oq_report(ex, p->addr, &m);
+    else if (gpu_only) return;
     else {
         static double test_ms = -1;
         if (test_ms < 0) {
@@ -332,7 +493,7 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
             vk_completion_add(ex->fence, counter_cb, a);
         }
     }
-    pending[pending_head++ % PENDING] = (typeof(pending[0])){p->addr, ex->fence, samples};
+    if (!gpu_only) pending[pending_head++ % PENDING] = (typeof(pending[0])){p->addr, ex->fence, samples};
 }
 
 // ---- conditional rendering
