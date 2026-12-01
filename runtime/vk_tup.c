@@ -56,6 +56,7 @@
 #include "tup_prep_spv.h"
 #include "tup_taa_meta_spv.h"
 #include "tup_tonemap_spv.h"
+#include "vk_exec.h"
 #include "vk_fg.h"
 #include "vk_rec.h"
 #include "vk_sl.h"
@@ -721,16 +722,71 @@ static void game_out_fill(VkCtx *c, VkCommandBuffer cb, const VkTupImage *g, uin
     barrier(cb, T.out.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, XF, VK_ACCESS_2_TRANSFER_READ_BIT, ALL, VK_ACCESS_2_MEMORY_READ_BIT);
 }
 
+static volatile int halton_off;
+
+// ---- XC3_GPU_PASSES=1: GPU sub-stage timing for vk_tup_record (prep / upscale / dither / game_out_fill)
+#define TUP_PT_SLOTS 128
+static struct {
+    int on;
+    VkQueryPool pool;
+    uint32_t next;
+    double period;
+    PlatMutex lock;
+    uint64_t prep_ns, up_ns, dith_ns, fill_ns, frames;
+} TP_PROF = {.on = -1, .lock = PLAT_MUTEX_INIT};
+
+typedef struct { uint32_t base; int hdr; } TupPtRec;
+
+static int tup_pt_on(VkCtx *c) {
+    if (TP_PROF.on >= 0) return TP_PROF.on;
+    const char *e = cfg_get("XC3_GPU_PASSES");
+    TP_PROF.on = 0;
+    if (!e || *e != '1') return 0;
+    VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                                .queryCount = TUP_PT_SLOTS * 5};
+    if (vkCreateQueryPool(c->device, &qi, NULL, &TP_PROF.pool) != VK_SUCCESS) return 0;
+    TP_PROF.period = c->props.limits.timestampPeriod;
+    TP_PROF.on = 1;
+    return 1;
+}
+
+static void tup_pt_cb(void *arg) {
+    TupPtRec *r = arg;
+    VkCtx *c = vk_ctx();
+    uint64_t t[5] = {0};
+    uint32_t cnt = r->hdr ? 3 : 5;
+    if (TP_PROF.pool && vkGetQueryPoolResults(c->device, TP_PROF.pool, r->base, cnt, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        plat_mutex_lock(&TP_PROF.lock);
+        if (t[1] >= t[0]) TP_PROF.prep_ns += (uint64_t)((double)(t[1] - t[0]) * TP_PROF.period);
+        if (t[2] >= t[1]) TP_PROF.up_ns += (uint64_t)((double)(t[2] - t[1]) * TP_PROF.period);
+        if (!r->hdr) {
+            if (t[3] >= t[2]) TP_PROF.dith_ns += (uint64_t)((double)(t[3] - t[2]) * TP_PROF.period);
+            if (t[4] >= t[3]) TP_PROF.fill_ns += (uint64_t)((double)(t[4] - t[3]) * TP_PROF.period);
+        }
+        if (++TP_PROF.frames >= 120) {
+            double f = (double)TP_PROF.frames * 1e6;
+            double p = TP_PROF.prep_ns / f, u = TP_PROF.up_ns / f, d = TP_PROF.dith_ns / f, fl = TP_PROF.fill_ns / f;
+            rt_log("gpu tup: %llu frames: prep %.3f ms, upscale %.3f ms, dither/conv %.3f ms, game_out/copy %.3f ms (total %.3f ms)",
+                   (unsigned long long)TP_PROF.frames, p, u, d, fl, p + u + d + fl);
+            TP_PROF.prep_ns = TP_PROF.up_ns = TP_PROF.dith_ns = TP_PROF.fill_ns = TP_PROF.frames = 0;
+        }
+        plat_mutex_unlock(&TP_PROF.lock);
+    }
+    free(r);
+}
+
 int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
     VkCtx *c = vk_ctx();
     if (!T.tried) init(c);
     int mode = vk_tup_mode();
+    if (mode == VK_TUP_OFF) return 0;
     int col_ok = f->hdr ? (f->color.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
                            f->color.format == VK_FORMAT_R16G16B16A16_SFLOAT)
                         : (f->color.format == VK_FORMAT_R8G8B8A8_UNORM);
-    if (!T.ok || mode == VK_TUP_OFF || !col_ok ||
-        (!f->own_out && !f->hdr && f->out.format != VK_FORMAT_R8G8B8A8_UNORM))
+    if (!T.ok || !col_ok || (!f->own_out && !f->hdr && f->out.format != VK_FORMAT_R8G8B8A8_UNORM)) {
+        __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
         return 0;
+    }
     uint32_t rw = f->color.w, rh = f->color.h, ow = f->out.w, oh = f->out.h;
     if (f->rw && f->rh) {   // the game's dynamic resolution drew a smaller scene into the same targets
         static uint32_t lw, lh;
@@ -739,9 +795,14 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
         lw = f->rw, lh = f->rh;
         rw = f->rw, rh = f->rh;
     }
-    if (f->depth.w < rw || f->depth.h < rh || f->motion.w < rw || f->motion.h < rh || !ensure_images(c, rw, rh, ow, oh))
+    if (f->depth.w < rw || f->depth.h < rh || f->motion.w < rw || f->motion.h < rh || !ensure_images(c, rw, rh, ow, oh)) {
+        __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
         return 0;
-    if (mode == VK_TUP_FSR3 && !ensure_ffx_mode(c, f->hdr)) return 0;
+    }
+    if (mode == VK_TUP_FSR3 && !ensure_ffx_mode(c, f->hdr)) {
+        __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
     if (mode != T.mode) T.reset = 1, T.mode = mode;   // the other upscaler's history is not this one's
     int use_fp16 = !f->hdr && T.tm_for_img != VK_NULL_HANDLE && f->color.image == T.tm_for_img &&
                    T.tm_for_w >= rw && T.tm_for_h >= rh && T.tm_fp16.view != VK_NULL_HANDLE;
@@ -753,7 +814,18 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
     if (!use_fp16) sv[0] = src_view(c, &f->color, f->color.format, VK_IMAGE_ASPECT_COLOR_BIT);
     sv[1] = src_view(c, &f->depth, f->depth.format, VK_IMAGE_ASPECT_DEPTH_BIT);
     sv[2] = src_view(c, &f->motion, f->motion.format, VK_IMAGE_ASPECT_COLOR_BIT);
-    if ((!use_fp16 && !sv[0]) || !sv[1] || !sv[2]) return 0;
+    if ((!use_fp16 && !sv[0]) || !sv[1] || !sv[2]) {
+        __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
+
+    uint64_t pt_fence = tup_pt_on(c) ? vk_exec_recording_fence() : 0;
+    uint32_t pt_base = 0;
+    if (pt_fence) {
+        pt_base = (TP_PROF.next++ % TUP_PT_SLOTS) * 5;
+        vkCmdResetQueryPool(cb, TP_PROF.pool, pt_base, 5);
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, TP_PROF.pool, pt_base);
+    }
 
     const VkPipelineStageFlags2 ALL = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                                 XF = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
@@ -805,6 +877,7 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
     }
     barrier(cb, T.out_fp16.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, G, ALL,
             VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    if (pt_fence) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, TP_PROF.pool, pt_base + 1);
 
     uint64_t now = kern_now_ns();
     float dt = T.last_ns && now > T.last_ns ? (float)((now - T.last_ns) / 1e6) : 16.7f;
@@ -875,7 +948,11 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
         vk_fg_inputs(cb, &di, &mi, f->jitter, d.cameraNear, d.cameraFovAngleVertical, T.reset, dt, dlss_tagged);
     }
     T.reset = 0;
-    if (!ok) return 0;
+    if (!ok) {
+        __atomic_store_n(&halton_off, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if (pt_fence) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, TP_PROF.pool, pt_base + 2);
     if (f->hdr) {
         // Pre-DoF linear HDR cutscene path: keep result in T.out_fp16 for output-resolution DoF/Bloom/Tonemap.
         barrier(cb, T.out_fp16.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, CS,
@@ -883,6 +960,10 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         barrier(cb, f->color.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, 0, ALL, 0);
         if (has_reactive) barrier(cb, f->reactive.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, XF, 0, ALL, 0);
+        if (pt_fence) {
+            TupPtRec *pr = malloc(sizeof *pr);
+            if (pr) *pr = (TupPtRec){pt_base, 1}, vk_completion_add(pt_fence, tup_pt_cb, pr);
+        }
         T.frames++;
         if (T.logged_mode != mode) {
             T.logged_mode = mode;
@@ -908,6 +989,7 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
     rec_push(T.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.dith_layout, 0, 2, dwd);
     vkCmdPushConstants(cb, T.dith_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dpc, &dpc);
     vkCmdDispatch(cb, (ow + 7) / 8, (oh + 7) / 8, 1);
+    if (pt_fence) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, TP_PROF.pool, pt_base + 3);
     if (f->own_out) {   // the caller brings T.out into the frame (vk_tup_result)
         barrier(cb, T.out.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, ALL,
                 VK_ACCESS_2_MEMORY_READ_BIT);
@@ -922,6 +1004,11 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
         vkCmdCopyImage(cb, T.out.image, G, f->out.image, G, 1, &cp);
         barrier(cb, f->out.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, XF, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL,
                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    }
+    if (pt_fence) {
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, TP_PROF.pool, pt_base + 4);
+        TupPtRec *pr = malloc(sizeof *pr);
+        if (pr) *pr = (TupPtRec){pt_base, 0}, vk_completion_add(pt_fence, tup_pt_cb, pr);
     }
     // later passes that write the game's inputs wait for the input pass
     if (!use_fp16) barrier(cb, f->color.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, 0, ALL, 0);
@@ -1353,7 +1440,9 @@ void vk_tup_release(void) {
     if (T.sampler) vkDestroySampler(c->device, T.sampler, NULL);
     if (T.layout) vkDestroyPipelineLayout(c->device, T.layout, NULL);
     if (T.dsl) vkDestroyDescriptorSetLayout(c->device, T.dsl, NULL);
+    if (TP_PROF.pool) vkDestroyQueryPool(c->device, TP_PROF.pool, NULL), TP_PROF.pool = VK_NULL_HANDLE, TP_PROF.on = -1;
     memset(&T, 0, sizeof T);
+    __atomic_store_n(&halton_off, 0, __ATOMIC_RELEASE);
 }
 
 // ---- gameplay Halton(2,3) camera jitter (patch set tup_jitter, XC3_TUP_HALTON)
@@ -1370,7 +1459,8 @@ static float halton_seq(uint32_t i, uint32_t base) {
 }
 
 static void tup_jitter_hook(Cpu *c) {
-    if (vk_tup_mode() == VK_TUP_OFF) return;
+    if (vk_tup_mode() == VK_TUP_OFF || __atomic_load_n(&halton_off, __ATOMIC_ACQUIRE)) return;
+    if (c->x[20] != 0) return;   // main 3D view only
     uint64_t scene_cfg = c->x[23];
     uint64_t view = c->x[9];
     if (!scene_cfg || !view) return;

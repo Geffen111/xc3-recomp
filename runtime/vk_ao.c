@@ -24,6 +24,7 @@
 #include "gtao_main_spv.h"
 #include "gtao_prefilter_spv.h"
 #include "host.h"
+#include "platform/platform.h"
 #include "vk.h"
 #include "vk_exec.h"
 #include "vk_rec.h"
@@ -479,6 +480,46 @@ void vk_ao_pass(VkExec *ex) {
     }
 }
 
+// ---- XC3_GPU_PASSES=1: GPU time for XeGTAO
+#define AO_PT_SLOTS 128
+static struct {
+    int on;
+    VkQueryPool pool;
+    uint32_t next;
+    double period;
+    PlatMutex lock;
+    uint64_t ns, frames;
+} AO_PROF = {.on = -1, .lock = PLAT_MUTEX_INIT};
+
+static int ao_pt_on(VkCtx *c) {
+    if (AO_PROF.on >= 0) return AO_PROF.on;
+    const char *e = cfg_get("XC3_GPU_PASSES");
+    AO_PROF.on = 0;
+    if (!e || *e != '1') return 0;
+    VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                                .queryCount = AO_PT_SLOTS * 2};
+    if (vkCreateQueryPool(c->device, &qi, NULL, &AO_PROF.pool) != VK_SUCCESS) return 0;
+    AO_PROF.period = c->props.limits.timestampPeriod;
+    AO_PROF.on = 1;
+    return 1;
+}
+
+static void ao_pt_cb(void *arg) {
+    uint32_t base = (uint32_t)(uintptr_t)arg;
+    VkCtx *c = vk_ctx();
+    uint64_t t[2] = {0};
+    if (AO_PROF.pool && vkGetQueryPoolResults(c->device, AO_PROF.pool, base, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        plat_mutex_lock(&AO_PROF.lock);
+        if (t[1] >= t[0]) AO_PROF.ns += (uint64_t)((double)(t[1] - t[0]) * AO_PROF.period);
+        if (++AO_PROF.frames >= 120) {
+            rt_log("gpu ao: %llu frames: XeGTAO (%s) %.3f ms", (unsigned long long)AO_PROF.frames,
+                   MODE_NAME[K.mode], AO_PROF.ns / 1e6 / (double)AO_PROF.frames);
+            AO_PROF.ns = AO_PROF.frames = 0;
+        }
+        plat_mutex_unlock(&AO_PROF.lock);
+    }
+}
+
 int vk_ao_draw(VkExec *ex, int count) {
     if (!vk_ao_active() || !K.gbuf || count > 6) return 0;
 
@@ -517,7 +558,18 @@ int vk_ao_draw(VkExec *ex, int count) {
         if (!init()) return 0;
         int was_in_pass = ex->in_pass;
         if (was_in_pass) vk_exec_pass_end(ex);
+        int prof = ao_pt_on(vk_ctx()) && ex->fence;
+        uint32_t pt_base = 0;
+        if (prof) {
+            pt_base = (AO_PROF.next++ % AO_PT_SLOTS) * 2;
+            vkCmdResetQueryPool(ex->cb, AO_PROF.pool, pt_base, 2);
+            vkCmdWriteTimestamp(ex->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, AO_PROF.pool, pt_base);
+        }
         K.ran = run_gtao(ex, &ex->color[0]);
+        if (prof && K.ran) {
+            vkCmdWriteTimestamp(ex->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, AO_PROF.pool, pt_base + 1);
+            vk_completion_add(ex->fence, ao_pt_cb, (void *)(uintptr_t)pt_base);
+        }
         if (!K.ran && was_in_pass) {
             ex->dirty |= VK_EXEC_DIRTY_VIEWPORT | VK_EXEC_DIRTY_SCISSOR;
             vk_exec_pass_begin(ex);
@@ -539,6 +591,7 @@ void vk_ao_frame(void) {
 void vk_ao_release(void) {
     VkCtx *c = vk_ctx();
     if (!c) return;
+    if (AO_PROF.pool) vkDestroyQueryPool(c->device, AO_PROF.pool, NULL), AO_PROF.pool = VK_NULL_HANDLE, AO_PROF.on = -1;
     dmip_free(1);
     work_free(1);
     if (K.p_pre) vkDestroyPipeline(c->device, K.p_pre, NULL);
