@@ -232,14 +232,17 @@ Without Actions, the same two scripts build the packages locally; on Windows run
 base game, the update, the four add-on files and `prod.keys` as named inputs and runs the setup without a window:
 
 ```
-python/python.exe -m installer --base=… --update=… --dlc=… --keys=… --default-lang=en-US --dest=<release>/game --progress-lines
+python/python.exe -m installer --base=… --update=… --dlc=… --keys=… --default-lang=system --dest=<release>/game --progress-lines
 ```
 
 On Linux the unpacked AppImage's `AppRun -m installer …` does the same (it hands a leading `-m` to the bundled Python).
 The game is built into `game/` inside the release folder, which a launcher update leaves alone, and started from there.
-`--progress-lines` is the launcher's progress protocol, and `--default-lang` keeps a player's language across runs.
+`--progress-lines` is the launcher's progress protocol, and `--default-lang=system` leaves the language to the
+system locale and to the player's own choice in the launcher or the game, across runs.
 The window and the command line are unchanged without these arguments.
 
-The manifest's settings edit `game/xc3.ini`, so each setting's key and values are the ones `xc3.ini.example` documents:
-change both together. `tests/recomplauncher_manifest_test.py` checks the file's own consistency; validate it against
-the schema at https://recomplauncher.com/schema/recomplauncher.json after an edit.
+The manifest's settings edit `game/xc3.ini`. Each key is `section/key`, written under that `[section]` as
+`xc3.ini.example` lays it out, with the values it documents: change both together. A "Game default" or "Automatic"
+choice writes an empty value, which leaves the key unset, so the game's own default applies (the Steam Deck's too).
+`tests/recomplauncher_manifest_test.py` checks the file's own consistency and its keys against `xc3.ini.example`;
+validate it against the schema at https://recomplauncher.com/schema/recomplauncher.json after an edit.
