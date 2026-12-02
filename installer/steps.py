@@ -232,7 +232,7 @@ class Check(Step):
         lang = ctx.options.lang or ctx.state.get('lang') or getattr(ctx.options, 'default_lang', None)
         if not lang:
             raise InstallError('check.lang_missing')
-        if lang not in ini.LANGUAGES:
+        if lang != ini.SYSTEM and lang not in ini.LANGUAGES:
             raise InstallError('check.lang_unknown', lang=lang, known=', '.join(ini.LANGUAGES))
         if lang in ini.NEED_SHARED_FONTS:
             rep.warning('warn.lang_needs_fonts', lang=lang)

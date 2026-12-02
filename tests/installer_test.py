@@ -230,6 +230,18 @@ class IniTest(unittest.TestCase):
             self.assertIn('vk_present = fifo', text)
             self.assertEqual(ini.get_language(text), 'ja')
 
+    def test_system_writes_no_language_and_keeps_a_later_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            example = d / 'xc3.ini.example'
+            example.write_text(self.EXAMPLE)
+            path = ini.write(d, ini.SYSTEM, example)
+            self.assertEqual(path.read_text(), self.EXAMPLE)
+            self.assertIsNone(ini.get_language(path.read_text()))
+            path.write_text(path.read_text().replace('# lang = en-US', 'lang = ko'))
+            ini.write(d, ini.SYSTEM, example)
+            self.assertEqual(ini.get_language(path.read_text()), 'ko')
+
 
 class EventsTest(unittest.TestCase):
     def test_lines_are_json_and_the_log_is_english(self):
