@@ -71,7 +71,9 @@ static const uint64_t ROLE_HASH[VK_TUP_ROLES] = {0, 0x8a739994fe8f27fdull, 0x386
 // The same draws translated with the gather coordinate bias (vk_caps.c vk_caps_init, gfx_shader_set_host): the first
 // four sample with textureGather, and the biased translation hashes differently; the last draw and the copy do not.
 // Measured on an RX 9070 XT with RADV (Mesa 26.2.6), which master biases; with the bias off the table above matches.
-// The bias bits are subTexelPrecisionBits (8 there), so other GPUs that get the bias should hash as here.
+// The bias bits are subTexelPrecisionBits (8 there), so other GPUs that get the bias should hash as here. These hashes
+// hold for an 8-bit bias only: another subTexelPrecisionBits, or an XC3_GATHER_BIAS override, translates the first four
+// draws differently again, and they are not found (XC3_TUP_DEBUG=1 logs the hashes to put here).
 static const uint64_t ROLE_HASH_BIASED[VK_TUP_ROLES] = {0, 0xd98b31593b0eedbbull, 0xe678f501d0ad2b98ull,
                                                         0xa03582083a014747ull, 0xea16faa2707721feull, 0x9a7f297f8b22180bull,
                                                         0xde3f095d826afe46ull};
@@ -142,18 +144,24 @@ static int knob(const char *key) {   // test keys, unset by default
 int vk_tup_role(const GfxShader *fs) {
     if (!fs) return VK_TUP_NONE;
     uint64_t h = gfx_shader_spirv_fnv(fs);
-    // The fragment shaders of the draws before each one, for when the last draw is found without the first (another
-    // translation hashes differently): the eight before it are logged, the first three times.
-    static uint64_t recent[8];
-    static unsigned n_recent, told_recent;
-    if (h == ROLE_HASH[VK_TUP_LAST] && told_recent < 3) {
-        told_recent++;
-        char b[8 * 20 + 1] = "";
-        for (unsigned i = 0; i < 8; i++)
-            snprintf(b + strlen(b), sizeof b - strlen(b), " %016llx", (unsigned long long)recent[(n_recent + i) % 8]);
-        rt_log("vk: temporal upscale: the fragment shaders of the eight draws before the last one (oldest first):%s", b);
+    // XC3_TUP_DEBUG=1: the fragment shaders of the draws before each one, for when the last draw is found without the
+    // first (another translation hashes differently): the eight before it are logged, the first three times.
+    static int debug = -1;
+    if (debug < 0) debug = knob("XC3_TUP_DEBUG");
+    if (debug) {
+        static uint64_t recent[8];
+        static unsigned n_recent, told_recent;
+        if (h == ROLE_HASH[VK_TUP_LAST] && told_recent < 3) {
+            told_recent++;
+            char b[8 * 20 + 1] = "";
+            for (unsigned i = 0; i < 8; i++)
+                snprintf(b + strlen(b), sizeof b - strlen(b), " %016llx",
+                         (unsigned long long)recent[(n_recent + i) % 8]);
+            rt_log("vk: temporal upscale: the fragment shaders of the eight draws before the last one"
+                   " (oldest first):%s", b);
+        }
+        if (recent[(n_recent + 7) % 8] != h) recent[n_recent++ % 8] = h;
     }
-    if (recent[(n_recent + 7) % 8] != h) recent[n_recent++ % 8] = h;
     int role = VK_TUP_NONE;
     for (int r = 1; r < VK_TUP_ROLES; r++)
         if (h == ROLE_HASH[r] || h == ROLE_HASH_BIASED[r]) role = r;
