@@ -21,16 +21,26 @@ float linearize(float d) {
     return (z > 0.0 && z < pc.far_clip) ? z : pc.far_clip;
 }
 
-// Weighted average of 4 depth taps favouring values close to the minimum depth (XeGTAO prefilter heuristic).
+// Weighted average of 4 depth taps favouring values close to the farthest non-sky depth (Intel XeGTAO_DepthMIPFilter).
+// Biasing toward the background depth stops foreground silhouettes (characters, structures) from bloating outward in
+// lower mips and casting dark halos onto background surfaces.
 float depth_mip_filter(float d0, float d1, float d2, float d3) {
-    float dmin = min(min(d0, d1), min(d2, d3));
-    if (dmin >= pc.far_clip * 0.99) return pc.far_clip;
-    float inv_range = 1.0 / max(dmin * 0.15, 0.05);
-    float w0 = clamp(1.0 - (d0 - dmin) * inv_range, 0.05, 1.0);
-    float w1 = clamp(1.0 - (d1 - dmin) * inv_range, 0.05, 1.0);
-    float w2 = clamp(1.0 - (d2 - dmin) * inv_range, 0.05, 1.0);
-    float w3 = clamp(1.0 - (d3 - dmin) * inv_range, 0.05, 1.0);
-    return (d0 * w0 + d1 * w1 + d2 * w2 + d3 * w3) / (w0 + w1 + w2 + w3);
+    float sky = pc.far_clip * 0.99;
+    float f0 = d0 < sky ? d0 : 0.0;
+    float f1 = d1 < sky ? d1 : 0.0;
+    float f2 = d2 < sky ? d2 : 0.0;
+    float f3 = d3 < sky ? d3 : 0.0;
+    float dmax = max(max(f0, f1), max(f2, f3));
+    if (dmax <= 0.0) return pc.far_clip;
+    int n_sky = int(d0 >= sky) + int(d1 >= sky) + int(d2 >= sky) + int(d3 >= sky);
+    if (n_sky >= 3) return pc.far_clip;
+    float inv_range = 1.0 / max(dmax * 0.12, 0.05);
+    float w0 = d0 < sky ? clamp(1.0 - (dmax - d0) * inv_range, 0.0, 1.0) : 0.0;
+    float w1 = d1 < sky ? clamp(1.0 - (dmax - d1) * inv_range, 0.0, 1.0) : 0.0;
+    float w2 = d2 < sky ? clamp(1.0 - (dmax - d2) * inv_range, 0.0, 1.0) : 0.0;
+    float w3 = d3 < sky ? clamp(1.0 - (dmax - d3) * inv_range, 0.0, 1.0) : 0.0;
+    float wsum = w0 + w1 + w2 + w3;
+    return wsum > 1e-5 ? (d0 * w0 + d1 * w1 + d2 * w2 + d3 * w3) / wsum : dmax;
 }
 
 void main() {

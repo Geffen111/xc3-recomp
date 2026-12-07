@@ -32,7 +32,9 @@ Report problems as issues, following [CONTRIBUTING.md](CONTRIBUTING.md).
 - Any game resolution and aspect ratio, including ultrawide 21:9 and 32:9 (`output_res`, `ui_fit`)
 - Upscaling and anti-aliasing (`upscaler`): NVIDIA DLSS and DLAA on RTX cards, AMD FSR 3 on any GPU, each in place of
   the game's own temporal reconstruction, with `render_scale` setting the share of the resolution the 3D scene draws
-  in; FSR 1 for a window larger than the game resolution
+  in. Select the native 100% preset under DLSS for DLAA. Render scale above 100%, up to 200%, allocates a larger
+  game image at restart and supersamples the scene and HUD. With TMAA or CMAA2, the Window Adapting Filter
+  (`window_filter`) offers AMD FSR 1 or bilinear filtering
 - Frame generation (`frame_gen`; takes a restart): NVIDIA DLSS Frame Generation on RTX 40 and 50 cards, AMD FSR 3 frame
   generation on any GPU, a generated frame between every two the game draws; DLSS Multi Frame Generation
   (`frame_gen_multi`, 3x to 6x) on RTX 50 cards. It needs a temporal upscaler (`fsr3`,

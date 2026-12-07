@@ -1306,8 +1306,9 @@ static VkDescriptorSet alloc_set(VkExec *ex, VkDescriptorSetLayout layout) {
 }
 
 static void support_in(const VkExec *ex, float in[3]) {   // what support_fill reads: viewport size, point size
-    in[0] = ex->in_pass && ex->has_vp ? ex->vp[0][2] : (float)ex->pass_w;
-    in[1] = ex->in_pass && ex->has_vp ? ex->vp[0][3] : (float)ex->pass_h;
+    float sc = ex->pass_scale > 1 ? (float)ex->pass_scale : 1.0f;
+    in[0] = ex->in_pass && ex->has_vp ? ex->vp[0][2] * sc : (float)ex->pass_w;
+    in[1] = ex->in_pass && ex->has_vp ? ex->vp[0][3] * sc : (float)ex->pass_h;
     in[2] = ex->point_size > 0 ? ex->point_size : 1.0f;
 }
 
@@ -1747,7 +1748,10 @@ static void record_fixed(VkExec *ex) {
     VkCommandBuffer cb = ex->cb;
     if (ex->dirty & VK_EXEC_DIRTY_VIEWPORT) {
         float x = 0, y = 0, w = (float)ex->pass_w, h = (float)ex->pass_h;
-        if (ex->has_vp && !widen_now) x = ex->vp[0][0], y = ex->vp[0][1], w = ex->vp[0][2], h = ex->vp[0][3];
+        if (ex->has_vp && !widen_now) {
+            float sc = ex->pass_scale > 1 ? (float)ex->pass_scale : 1.0f;
+            x = ex->vp[0][0] * sc, y = ex->vp[0][1] * sc, w = ex->vp[0][2] * sc, h = ex->vp[0][3] * sc;
+        }
         if (w < 1) w = 1;
         if (h < 1) h = 1;
         VkViewport v = {x, y + h, w, -h, ex->depth_range[0], ex->depth_range[1]};   // the y flip: negative height
@@ -2231,9 +2235,26 @@ static int tup_samples_image(const VkExec *ex, VkImage img) {
     return 0;
 }
 
+// Detects CAM_MODE == 2 physical thin-lens DoF by its unique SPIR-V float constant 30303.0293f (0x46ecb60f).
+static int tup_dof_is_thin_lens(const GfxShader *fs) {
+    static struct { uint64_t h; int v; } cache[16];
+    static unsigned n;
+    uint64_t h = gfx_shader_spirv_fnv(fs);
+    for (unsigned i = 0; i < n; i++)
+        if (cache[i].h == h) return cache[i].v;
+    uint64_t words = 0;
+    const uint32_t *w = gfx_shader_spirv(fs, &words);
+    int thin = 0;
+    for (uint64_t i = 0; w && i < words; i++) {
+        if (w[i] == 0x46ecb60fu) { thin = 1; break; }
+    }
+    if (n < 16) cache[n++] = (typeof(cache[0])){h, thin};
+    return thin;
+}
+
 // 1: the draw is one of the reconstruction's and is skipped. The first captures colour (texture slot 0), motion (2),
 // depth (3) and, from its block c4, the jitter phase ([2].z); the last records the upscaler into its target instead.
-static int tup_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
+static int tup_draw(VkExec *ex, const GfxShader *vs, const GfxShader *fs, int32_t count) {
     int role = vk_tup_role(fs);
     // Anti-banding tonemap replacement (prog 211, fs 8783a72167213db6): detected structurally by its unique
     // 1x RGBA8 target + 3 textures (slot 0 R11G11B10F HDR, slot 2 16x16x16 3D LUT, slot 4 1x1 R16F exposure).
@@ -2308,7 +2329,8 @@ static int tup_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
     //      output resolution (1920x1080) and let XC3's own draw proceed.
     //   3. At Tonemap (prog 211 above): tonemap T.out_fp16 -> T.out at output resolution with optional TPDF-IGN dither.
     //   4. At Final Composite (prog 257/261): copy T.out directly into the frame target.
-    if (!role && !TU.captured && !TU.cut_failed && vk_tup_mode() != VK_TUP_OFF && vk_tup_mode() != VK_TUP_CMAA2) {
+    if (!role && !TU.captured && !TU.cut_failed && vk_tup_mode() != VK_TUP_OFF && vk_tup_mode() != VK_TUP_CMAA2 &&
+        cfg_bool("XC3_CUTSCENE_TUP")) {
         if (!TU.cut_armed && ex->pass_ncolor == 4 && !ex->depth.image && count <= 6 &&
             ex->color[0].image && ex->color[0].img && ex->color[1].image && ex->color[1].img &&
             ex->color[2].image && ex->color[2].img && ex->color[3].image && ex->color[3].img &&
@@ -2405,41 +2427,63 @@ static int tup_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
                 vk_exec_draw_new_cb();
                 return 0;   // always let XC3's own prog 248/252 run unmodified for stable exposure/DoF/bloom
             }
-        } else if (TU.cut_armed && ex->pass_ncolor == 1 && !ex->depth.image && count <= 6) {
+        } else if (TU.cut_armed && (ex->pass_ncolor == 1 || ex->pass_ncolor == 2) && !ex->depth.image && count <= 6) {
             const VkExecTarget *t = &ex->color[0];
             if (TU.cut_hdr_ready && t->image && t->img && t->image == TU.cut_hdr_img && ex->pipe.color.blend_en) {
                 const GfxShaderRes *tres = NULL;
                 int ntex = gfx_shader_resources(fs, GFX_RES_TEX, &tres);
-                if (ntex == 3) {
-                    // DoF composite (prog 198, fs 6a04bc13127bd8b5): slot 0 RGBA8 linear depth meta, slot 1 RGBA16F
-                    // bokeh, slot 2 R16F near CoC -> mirror onto T.out_fp16 at output resolution.
+                int mirrored = 0;
+                if (ntex == 2 || ntex == 3) {
+                    // DoF composite (f_7000f6f548): binds 1 color target normally or 2 color targets under TMAA_MODE=3,
+                    // with 3 textures (meta RGBA8 + bokeh RGBA16F/R11G11B10F + near_c R16F) when AUTO_FOCUS!=0 or
+                    // 2 textures (meta + bokeh, far-only) when AUTO_FOCUS==0.
                     VkTupImage meta = {0}, bokeh = {0}, near_c = {0};
-                    if (tup_image(ex, 0, &meta) && meta.format == VK_FORMAT_R8G8B8A8_UNORM &&
-                        meta.w == t->width && meta.h == t->height &&
-                        tup_image(ex, 1, &bokeh) && bokeh.format == VK_FORMAT_R16G16B16A16_SFLOAT &&
-                        bokeh.w > 0 && bokeh.w <= t->width && bokeh.h > 0 && bokeh.h <= t->height &&
-                        tup_image(ex, 2, &near_c) && near_c.format == VK_FORMAT_R16_SFLOAT &&
-                        near_c.w > 0 && near_c.w <= t->width && near_c.h > 0 && near_c.h <= t->height) {
+                    int near_ok = ntex == 2 ||
+                                  (tup_image(ex, 2, &near_c) && near_c.format == VK_FORMAT_R16_SFLOAT &&
+                                   near_c.w > 0 && near_c.w <= t->width && near_c.h > 0 && near_c.h <= t->height);
+                    if (near_ok &&
+                        tup_image(ex, 0, &meta) && meta.format == VK_FORMAT_R8G8B8A8_UNORM &&
+                        meta.w > 0 && meta.w <= t->width && meta.h > 0 && meta.h <= t->height &&
+                        tup_image(ex, 1, &bokeh) &&
+                        (bokeh.format == VK_FORMAT_R16G16B16A16_SFLOAT ||
+                         bokeh.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) &&
+                        bokeh.w > 0 && bokeh.w <= t->width && bokeh.h > 0 && bokeh.h <= t->height) {
                         float fc3[16] = {0};
                         if (ubo_peek(ex, NVN_STAGE_FS, 3, 0, fc3, sizeof fc3)) {
+                            VkTupImage rat = {0};
+                            if (vs) {
+                                const GfxShaderRes *vtres = NULL;
+                                if (gfx_shader_resources(vs, GFX_RES_TEX, &vtres) == 1 &&
+                                    vtres[0].slot >= 0 && vtres[0].slot < 128)
+                                    tup_image_handle(ex->tex[NVN_STAGE_VS][vtres[0].slot], &rat);
+                            }
+                            int thin_lens = tup_dof_is_thin_lens(fs);
                             VkTupCutDof dof = {
-                                .meta_in = meta, .bokeh_in = bokeh, .near_in = near_c,
+                                .meta_in = meta, .bokeh_in = bokeh, .near_in = near_c, .rat_in = rat,
                                 .focus_far = fc3[4], .inv_range = fc3[5], .dof_strength = fc3[6], .power = fc3[7],
+                                .dofpam_x = fc3[8], .dofpam_y = fc3[9],
                                 .dx = fc3[12], .dy = fc3[13],
                                 .c1 = {8128.125f, 0.0f, 0.0f},
                                 .uv1_sb = {1.0f, 1.0f, 0.0f, 0.0f},
+                                .thin_lens = thin_lens,
                             };
                             ubo_peek(ex, NVN_STAGE_VS, 3, 0, dof.uv1_sb, sizeof dof.uv1_sb);
                             c1_peek(ex, NVN_STAGE_FS, 0, dof.c1, sizeof dof.c1);
                             vk_exec_barrier(ex);
                             if (vk_tup_cut_dof(ex->cb, &dof)) {
                                 ex->recorded++;
-                                static int dof_logged;
-                                if (!dof_logged++ && cfg_get("XC3_TUP_DEBUG"))
-                                    rt_log("vk: temporal upscale: cutscene DoF hooked (far %.3f inv %.4f str %.3f pow %.3f dx/dy %.5f/%.5f c1 %.3f/%.4f/%.4f uv1 %.3f/%.3f/%.3f/%.3f, fs %016llx)",
-                                           dof.focus_far, dof.inv_range, dof.dof_strength, dof.power, dof.dx, dof.dy,
-                                           dof.c1[0], dof.c1[1], dof.c1[2], dof.uv1_sb[0], dof.uv1_sb[1], dof.uv1_sb[2],
-                                           dof.uv1_sb[3], (unsigned long long)gfx_shader_spirv_fnv(fs));
+                                mirrored = 1;
+                                static unsigned dof_logged;
+                                unsigned bit = 1u << ((ntex == 3 ? 1 : 0) | (ex->pass_ncolor == 2 ? 2 : 0) |
+                                                      (thin_lens ? 4 : 0) | (rat.image ? 8 : 0));
+                                if (!(dof_logged & bit) && cfg_get("XC3_TUP_DEBUG")) {
+                                    dof_logged |= bit;
+                                    rt_log("vk: temporal upscale: cutscene DoF hooked (%d-tex, %u-rt, %s%s, far %.3f inv %.4f str %.3f pow %.3f pam %.3f/%.3f, fs %016llx)",
+                                           ntex, ex->pass_ncolor, thin_lens ? "thin-lens" : "linear",
+                                           rat.image ? "+autofocus" : "", dof.focus_far, dof.inv_range,
+                                           dof.dof_strength, dof.power, dof.dofpam_x, dof.dofpam_y,
+                                           (unsigned long long)gfx_shader_spirv_fnv(fs));
+                                }
                             }
                             vk_exec_pass_begin(ex);
                             ex->dirty = VK_EXEC_DIRTY_ALL;
@@ -2447,7 +2491,8 @@ static int tup_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
                             return 0;
                         }
                     }
-                } else if ((ntex == 1 || ntex == 2) && tres[0].slot == 0) {
+                }
+                if (!mirrored && (ntex == 1 || ntex == 2) && tres[0].slot == 0) {
                     // Bloom additive composite: 1-tex (prog 408, fs e1ebeaa2563de206: tex0 * scale) or 2-tex bloom+glare
                     // (fs 97885163058621e2: tex0 * scale + tex1).
                     VkTupImage bloom = {0}, glare = {0};
@@ -2462,6 +2507,7 @@ static int tup_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
                             vk_exec_barrier(ex);
                             if (vk_tup_cut_bloom(ex->cb, &bloom, ntex == 2 ? &glare : NULL, scale)) {
                                 ex->recorded++;
+                                mirrored = 1;
                                 static unsigned bloom_logged;
                                 unsigned bit = 1u << (ntex == 2 ? 1 : 0);
                                 if (!(bloom_logged & bit) && cfg_get("XC3_TUP_DEBUG")) {
@@ -2478,8 +2524,24 @@ static int tup_draw(VkExec *ex, const GfxShader *fs, int32_t count) {
                         }
                     }
                 }
+                if (!mirrored && cfg_get("XC3_TUP_DEBUG")) {
+                    static uint64_t seen_unmir[8];
+                    static unsigned n_unmir;
+                    uint64_t fh = gfx_shader_spirv_fnv(fs);
+                    int known = 0;
+                    for (unsigned i = 0; i < n_unmir; i++)
+                        if (seen_unmir[i] == fh) known = 1;
+                    if (!known && n_unmir < 8) {
+                        seen_unmir[n_unmir++] = fh;
+                        VkTupImage t0 = {0}, t1 = {0}, t2 = {0};
+                        tup_image(ex, 0, &t0), tup_image(ex, 1, &t1), tup_image(ex, 2, &t2);
+                        rt_log("vk: temporal upscale: unmirrored cut_hdr draw fs %016llx (ncolor %u, ntex %d, t0 %d %ux%u, t1 %d %ux%u, t2 %d %ux%u)",
+                               (unsigned long long)fh, ex->pass_ncolor, ntex, (int)t0.format, t0.w, t0.h,
+                               (int)t1.format, t1.w, t1.h, (int)t2.format, t2.w, t2.h);
+                    }
+                }
             }
-            if (t->image && t->img && t->img->format == VK_FORMAT_R8G8B8A8_UNORM) {
+            if (ex->pass_ncolor == 1 && t->image && t->img && t->img->format == VK_FORMAT_R8G8B8A8_UNORM) {
                 unsigned out[2], scene[2];
                 res_sizes(out, scene);
                 VkTupImage s0 = {0};
@@ -2874,6 +2936,7 @@ void vk_exec_tup_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h) {
     vk_tup_frame_end();
     vk_ao_frame();
     vk_aniso_sync();
+    rt_patches_sync();
     if (img && (TP.img[0] != img || TP.w != w || TP.h != h || TP.fmt != fmt)) {
         if (TP.w != w || TP.h != h || TP.fmt != fmt) memset(&TP, 0, sizeof TP);
         int k = 0;
@@ -3101,7 +3164,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         if (gs_wait) gs = shader_for(ex, NVN_STAGE_GS, &has_gs, NULL, 1);
     }
     if (!vs || (has_fs && !fs) || (has_gs && !gs)) return 0;
-    if (fs && tup_draw(ex, fs, count)) return 0;
+    if (fs && tup_draw(ex, vs, fs, count)) return 0;
     if (fs && cut_exposure_fix(ex, fs)) return 0;
     if (fs && vk_ao_draw(ex, count)) return 0;
     if (fs && TU.fix.image) tup_fixup_sampled(ex, fs);
@@ -3204,6 +3267,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     if (vk_dump_armed) vk_dump_draw(ex, &s, p, info);
     vk_exec_oq_draw(ex);
     if (ex->xfb.on && !ex->xfb.active) xfb_start(ex);
+    if (fs) vk_ao_stock_draw(ex, count);
     return 1;
 }
 

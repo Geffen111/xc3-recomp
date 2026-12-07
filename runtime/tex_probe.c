@@ -529,6 +529,14 @@ static int test_textures(pool_t *tpool, pool_t *phys) {
     vk_write_texels(&g, NULL, &all, gl[0], 256, 256 * 64);
     if (read_back(&g, 0, gl, 0, "physical-pool RGBA8 WriteTexels")) return 1;
 
+    // A streamed texture may reach the descriptor table before its first draw creates
+    // an image. An older image cached at that address has a different format and size.
+    tex_t streamed = make_tex(tpool, 0x40000, 0x25, 32, 24, 1, 3);
+    vk_texture_register(6, &streamed, NULL);
+    const VkTexImage *first = vk_texture_by_id(6, NULL, NULL);
+    GCHECK(first && first->width == 32 && first->height == 24 && first->format == VK_FORMAT_R8G8B8A8_UNORM,
+           "new texture slot resolved to the previous allocation's image");
+    vk_texture_release(&streamed);
     // a slot of a finalized texture follows the live texture at the same storage (MNG hle_nvn.c)
     vk_texture_register(5, &b, NULL);
     vk_texture_release(&b);
@@ -544,7 +552,7 @@ static int test_textures(pool_t *tpool, pool_t *phys) {
     vk_sampler_register(0, &sp);
     VkSampler s0 = vk_sampler_by_id(0), s1 = vk_sampler_for(&sp);
     GCHECK(s0 && s0 == s1 && !vk_sampler_by_id(1), "sampler slots");
-    g_gpu_checks += 7;
+    g_gpu_checks += 8;
     vk_texture_release(&t), vk_texture_release(&b2), vk_texture_release(&g);
     for (int i = 0; i < 4; i++) free(lin[i]), free(bl[i]);
     free(gl[0]);

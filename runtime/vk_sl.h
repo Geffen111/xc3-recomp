@@ -40,12 +40,11 @@ PFN_vkVoidFunction vk_sl_proc(VkDevice dev, const char *name);   // Streamline's
 // Streamline's proxy of an instance function while DLSS Frame Generation is wanted (the window's surface), or NULL.
 PFN_vkVoidFunction vk_sl_instance_proc(VkInstance inst, const char *name);
 // Records DLSS for frame id (vk_fg_frame): colour, depth (R32F, 0 near, 1 at infinity), motion (RG16F UV offsets to
-// the previous frame) at the render size, out at the output size; jitter in render pixels. dlaa: DLAA was asked for
-// (the mode still follows the render share; a smaller scene is logged). The depth and motion tags serve DLSS Frame
-// Generation too.
+// the previous frame) at the render size, out at the output size; jitter in render pixels. The mode follows the render share.
+// The depth and motion tags serve DLSS Frame Generation too.
 int vk_sl_evaluate(VkCommandBuffer cb, uint64_t id, const VkSlImage *color, const VkSlImage *depth,
                    const VkSlImage *motion, const VkSlImage *out, const float jitter[2], float near_z, float fov_y,
-                   int reset, int dlaa, int hdr);
+                   int reset, int hdr);
 // DLSS Frame Generation's inputs of frame id when DLSS does not upscale it (the same images as vk_sl_evaluate's).
 int vk_sl_fg_inputs(VkCommandBuffer cb, uint64_t id, const VkSlImage *depth, const VkSlImage *motion,
                     const float jitter[2], float near_z, float fov_y, int reset);
@@ -62,6 +61,7 @@ void vk_sl_swapchain_made(void);           // a swapchain was made: Reflex's mod
 int vk_sl_reflex_mode(void);               // the Reflex mode pacing frames: 0 none, 1 on, 2 with boost
 int vk_sl_fg_active(void);                // generation was on at the last present
 int vk_sl_fg_factor(void);                // frames shown per drawn one: 2 to 4 while on (Multi Frame Generation), else 1
+int vk_sl_fg_max_multiplier(void);        // max reported by the device; 0 before it reports support
 uint64_t vk_sl_fg_shown(void);            // frames DLSS-G presented so far, drawn and generated
 // Before the swapchain goes away: generation off with its resources freed, and the device idle through Streamline's
 // vkDeviceWaitIdle, which also waits for the frames its present thread still holds.

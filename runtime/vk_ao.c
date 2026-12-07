@@ -1,8 +1,9 @@
-// XeGTAO ambient occlusion replacement for XC3's quarter-res TSSAO (XC3_AO = original | light | medium | strong, live).
+// XC3's native TSSAO and the optional XeGTAO replacement (XC3_AO = tssao | xegtao, live).
 //
 // XC3's stock TSSAO runs 8 quarter-resolution (W/4 x H/4) passes (P0192..P0197, P0216..P0217) followed by a single
 // half-resolution (W/2 x H/2) R8_UNORM upsample (P0218) sampled by deferred lighting (P0219/P0221) with linear UV
-// coordinates. When XC3_AO != original:
+// coordinates. TSSAO can adjust that mask at half resolution or reconstruct it at full resolution along depth edges.
+// With XeGTAO:
 //   - The G-buffer pass (6 colour targets + D32FS8 scene depth >= 320 px wide) provides full-res scene depth, G-buffer
 //     target 1 (material/toon exclusion mask in .a), and the camera projection matrix from vs ubo c3.
 //   - The 8 quarter-res TSSAO intermediate passes are skipped.
@@ -10,9 +11,8 @@
 //       1. gtao_prefilter.comp: linearize scene depth into a 4-mip R32F pyramid (closest-biased weighted filter).
 //       2. gtao_main.comp: horizon-based GTAO using the depth pyramid and XC3's exact G-buffer material mask.
 //       3. gtao_denoise.comp (x2): separable H + V depth-aware bilateral denoise into RGBA8_UNORM.
-//   - Light runs at half render-res (W/2 x H/2) and blits into the game's R8 target. Medium and Strong run at full
-//     render-res (W x H), blit into the game's target, and swap lighting's descriptor view (vk_ao_swap_image) so
-//     deferred lighting reads full render-res occlusion directly.
+//   - Low runs at half render-res (W/2 x H/2). Higher quality tiers sample at scene resolution. Strength is applied
+//     to the final visibility after denoising, independently of the sample counts.
 #include "vk_ao.h"
 
 #include <math.h>
@@ -25,6 +25,7 @@
 #include "gtao_prefilter_spv.h"
 #include "host.h"
 #include "platform/platform.h"
+#include "tssao_refine_spv.h"
 #include "vk.h"
 #include "vk_exec.h"
 #include "vk_rec.h"
@@ -32,44 +33,42 @@
 #define SCENE_MIN_W 320u
 #define DEPTH_MIPS 4
 
-enum { MODE_ORIGINAL, MODE_LIGHT, MODE_MEDIUM, MODE_STRONG };
-static const char *const MODE_NAME[] = {"original", "light", "medium", "strong"};
+enum { MODE_TSSAO, MODE_XEGTAO };
+enum { QUALITY_LOW, QUALITY_MEDIUM, QUALITY_HIGH, QUALITY_ULTRA };
+static const char *const QUALITY_NAME[] = {"low", "medium", "high", "ultra"};
 
 typedef struct {
-    float radius;     // world-space radius (metres)
-    float power;      // final visibility exponent
-    float max_px;     // screen-space radius cap (at 1080p render height)
-    float lo;         // minimum AO floor (lo + (1 - lo) * vis)
     int slices;       // GTAO slice count
     int steps;        // steps per direction per slice
     int full_res;     // 0: W/2 x H/2, 1: W x H (full render-res + descriptor swap)
-} Look;
+} Quality;
 
-static const Look LOOKS[4] = {
-    {0},
-    {1.6f, 1.60f,  64.0f, 0.08f, 2, 4, 0},   // Light: half-res, crisp subtle creases
-    {2.6f, 2.40f, 112.0f, 0.02f, 3, 4, 1},   // Medium: full-res, balanced creases + foliage/props
-    {3.8f, 3.20f, 160.0f, 0.00f, 4, 5, 1},   // Strong: full-res, deep contact & wide crevices
+static const Quality QUALITIES[] = {
+    {2, 4, 0}, {3, 4, 1}, {4, 5, 1}, {6, 6, 1},
 };
 
+#define GTAO_RADIUS 0.95f
+#define GTAO_POWER 1.65f
+#define GTAO_MAX_PX 64.0f
+#define GTAO_FLOOR 0.10f
 #define FADE_START 450.0f
 #define FADE_END 950.0f
 #define FAR_CLIP 25000.0f
-#define DENOISE_SHARP 28.0f
+#define DENOISE_SHARP 48.0f
 
 enum { IMG_A, IMG_B, IMG_F, NIMG };
 
 VkImage vk_ao_swap_image;
 
 static struct {
-    int tried, ok;
-    int mode;
+    int tried, ok, stock_tried;
+    int configured, mode, quality, stock_full, strength;
     unsigned cfg_ver;
     PFN_vkCmdPushDescriptorSetKHR push;
     VkFormat work_fmt;   // RG16F, or RGBA16F when RG16F lacks STORAGE_IMAGE_BIT
     VkDescriptorSetLayout dsl_pre, dsl_ao;
     VkPipelineLayout lay_pre, lay_ao;
-    VkPipeline p_pre, p_main, p_denoise;
+    VkPipeline p_pre, p_main, p_denoise, p_stock;
     VkSampler near_mip;  // nearest, mipmap nearest, maxLod = DEPTH_MIPS - 1
 
     // Depth pyramid (scene size sw x sh, DEPTH_MIPS levels, R32F)
@@ -84,38 +83,47 @@ static struct {
     VkImage img[NIMG];
     VmaAllocation mem[NIMG];
     VkImageView view[NIMG];
+    VkImage stock_img;
+    VkImageView stock_view;
+    VmaAllocation stock_mem;
+    uint32_t stock_w, stock_h;
+    VkImageView swap_view;
 
     // Per-frame captured state
-    int gbuf, has_proj, ran;
+    int gbuf, has_proj, ran, stock_quarter;
+    VkImage stock_pending;
     VkExecTarget depth, gbuf1;
     float proj[4];   // a, b, proj_x, proj_y
-    uint64_t frames;
+    uint64_t frames, stock_frames;
 } K;
 
-static int parse_mode(void) {
-    const char *s = cfg_value("XC3_AO");
-    if (!s || !*s) return MODE_ORIGINAL;
-    if (!strcmp(s, "light")) return MODE_LIGHT;
-    if (!strcmp(s, "medium")) return MODE_MEDIUM;
-    if (!strcmp(s, "strong")) return MODE_STRONG;
-    return MODE_ORIGINAL;
-}
-
-int vk_ao_active(void) {
+static int ao_active(void) {
     unsigned v = cfg_version();
-    if (v != K.cfg_ver || !K.cfg_ver) {
-        K.cfg_ver = v ? v : 1;
-        int m = parse_mode();
-        if (m != K.mode) {
-            K.mode = m;
-            if (!m) vk_ao_swap_image = VK_NULL_HANDLE;
-            rt_log("vk: ambient occlusion: %s", MODE_NAME[m]);
+    // Keep the method and parameters fixed once the frame has a G-buffer.
+    if (!K.gbuf && (!K.configured || v != K.cfg_ver)) {
+        int xe = !strcmp(cfg_value("XC3_AO"), "xegtao");
+        const char *q = cfg_value("XC3_AO_XEGTAO_QUALITY");
+        int quality = !strcmp(q, "low") ? QUALITY_LOW : !strcmp(q, "high") ? QUALITY_HIGH
+                    : !strcmp(q, "ultra") ? QUALITY_ULTRA : QUALITY_MEDIUM;
+        int full = !strcmp(cfg_value("XC3_AO_TSSAO_QUALITY"), "full");
+        int strength = cfg_int(xe ? "XC3_AO_XEGTAO_STRENGTH" : "XC3_AO_TSSAO_STRENGTH");
+        strength = strength < 0 ? 0 : strength > 200 ? 200 : strength;
+        if (!K.configured || K.mode != xe || K.quality != quality || K.stock_full != full || K.strength != strength) {
+            rt_log("vk: ambient occlusion: %s (%s, strength %d%%)", xe ? "XeGTAO" : "TSSAO",
+                   xe ? QUALITY_NAME[quality] : full ? "full-resolution reconstruction" : "original", strength);
+            K.frames = K.stock_frames = 0;
         }
+        K.configured = 1;
+        K.cfg_ver = v;
+        K.mode = xe ? MODE_XEGTAO : MODE_TSSAO;
+        K.quality = quality;
+        K.stock_full = full;
+        K.strength = strength;
     }
-    return K.mode != MODE_ORIGINAL;
+    return K.mode == MODE_XEGTAO || K.stock_full || K.strength != 100;
 }
 
-int vk_ao_need_proj(void) { return K.mode != MODE_ORIGINAL && K.gbuf && !K.has_proj; }
+int vk_ao_need_proj(void) { return K.gbuf && !K.has_proj && (K.mode == MODE_XEGTAO || K.stock_full); }
 
 void vk_ao_set_proj(const float proj[4]) {
     memcpy(K.proj, proj, sizeof K.proj);
@@ -347,9 +355,9 @@ static void full_barrier(VkCommandBuffer cb) {
 static int run_gtao(VkExec *ex, const VkExecTarget *t) {
     VkCommandBuffer cb = ex->cb;
     const VkExecTarget *z = &K.depth, *g1 = &K.gbuf1;
-    const Look *L = &LOOKS[K.mode];
+    const Quality *q = &QUALITIES[K.quality];
     uint32_t sw = z->width, sh = z->height;
-    uint32_t ow = L->full_res ? sw : t->width, oh = L->full_res ? sh : t->height;
+    uint32_t ow = q->full_res ? sw : t->width, oh = q->full_res ? sh : t->height;
 
     vk_exec_barrier(ex);
     if (!ensure_images(cb, sw, sh, ow, oh)) return 0;
@@ -409,9 +417,9 @@ static int run_gtao(VkExec *ex, const VkExecTarget *t) {
             int32_t slices, steps;
         } pcm = {
             {K.proj[0], K.proj[1], K.proj[2], K.proj[3]},
-            {L->radius, L->power, FADE_START, FADE_END},
+            {GTAO_RADIUS, GTAO_POWER, FADE_START, FADE_END},
             {(float)ow, (float)oh}, {(float)sw, (float)sh},
-            L->max_px * ((float)sh / 1080.0f), L->lo, L->slices, L->steps};
+            GTAO_MAX_PX * ((float)sh / 1080.0f), GTAO_FLOOR, q->slices, q->steps};
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, K.p_main);
         rec_push(K.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, K.lay_ao, 0, 5, wr);
         vkCmdPushConstants(cb, K.lay_ao, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcm, &pcm);
@@ -439,7 +447,7 @@ static int run_gtao(VkExec *ex, const VkExecTarget *t) {
                                            .pImageInfo = &ii[i]};
         }
         float pcd[8] = {(float)ow, (float)oh, pass ? 0.0f : 1.0f, pass ? 1.0f : 0.0f,
-                        pass ? 1.0f : 0.0f, DENOISE_SHARP, 0.0f, 0.0f};
+                        pass ? 1.0f : 0.0f, DENOISE_SHARP, K.strength / 100.0f, 0.0f};
         rec_push(K.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, K.lay_ao, 0, 5, wr);
         vkCmdPushConstants(cb, K.lay_ao, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcd, pcd);
         vkCmdDispatch(cb, (ow + 7) / 8, (oh + 7) / 8, 1);
@@ -455,7 +463,10 @@ static int run_gtao(VkExec *ex, const VkExecTarget *t) {
                    ow == t->width ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
     full_barrier(cb);
     vk_texture_gpu_written(t->tex);
-    if (L->full_res) vk_ao_swap_image = t->image;
+    if (q->full_res) {
+        vk_ao_swap_image = t->image;
+        K.swap_view = K.view[IMG_F];
+    }
 
     ex->recorded += 28;
     ex->dirty = VK_EXEC_DIRTY_ALL;
@@ -463,13 +474,13 @@ static int run_gtao(VkExec *ex, const VkExecTarget *t) {
 
     if (++K.frames == 1 || K.frames % 3600 == 0)
         rt_log("vk: XeGTAO: %llu frames (%s, %ux%u, scene %ux%u, proj %.5f %.5f %.3f %.3f)",
-               (unsigned long long)K.frames, MODE_NAME[K.mode], ow, oh, sw, sh,
+               (unsigned long long)K.frames, QUALITY_NAME[K.quality], ow, oh, sw, sh,
                K.proj[0], K.proj[1], K.proj[2], K.proj[3]);
     return 1;
 }
 
 void vk_ao_pass(VkExec *ex) {
-    if (!vk_ao_active()) return;
+    if (!ao_active()) return;
     const VkExecTarget *z = &ex->depth;
     if (ex->pass_ncolor >= 5 && z->image && z->img && z->format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
         z->width >= SCENE_MIN_W && z->samples <= 1 && ex->color[1].image && ex->color[1].img &&
@@ -512,24 +523,35 @@ static void ao_pt_cb(void *arg) {
         plat_mutex_lock(&AO_PROF.lock);
         if (t[1] >= t[0]) AO_PROF.ns += (uint64_t)((double)(t[1] - t[0]) * AO_PROF.period);
         if (++AO_PROF.frames >= 120) {
-            rt_log("gpu ao: %llu frames: XeGTAO (%s) %.3f ms", (unsigned long long)AO_PROF.frames,
-                   MODE_NAME[K.mode], AO_PROF.ns / 1e6 / (double)AO_PROF.frames);
+            rt_log("gpu ao: %llu frames: XeGTAO %.3f ms", (unsigned long long)AO_PROF.frames,
+                   AO_PROF.ns / 1e6 / (double)AO_PROF.frames);
             AO_PROF.ns = AO_PROF.frames = 0;
         }
         plat_mutex_unlock(&AO_PROF.lock);
     }
 }
 
+static int quarter_ao(const VkExec *ex) {
+    if (ex->pass_w != K.depth.width / 4 || ex->pass_h != K.depth.height / 4) return 0;
+    const VkExecTarget *t = &ex->color[0];
+    if (ex->pass_ncolor == 0) return ex->depth.image && ex->depth.format == VK_FORMAT_D16_UNORM;
+    if (ex->pass_ncolor == 1)
+        return t->image && (t->format == VK_FORMAT_R8_UNORM || t->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    return ex->pass_ncolor == 2 && t->image && ex->color[1].image &&
+           t->format == VK_FORMAT_R8_UNORM && ex->color[1].format == VK_FORMAT_R8_UNORM;
+}
+
+static int half_ao(const VkExec *ex) {
+    const VkExecTarget *t = &ex->color[0];
+    return ex->pass_ncolor == 1 && !ex->depth.image && t->image && t->img &&
+           t->format == VK_FORMAT_R8_UNORM && t->width == K.depth.width / 2 && t->height == K.depth.height / 2 &&
+           !t->is3d && t->layers == 1 && t->samples <= 1;
+}
+
 int vk_ao_draw(VkExec *ex, int count) {
-    if (!vk_ao_active() || !K.gbuf || count > 6) return 0;
-
-    uint32_t qw = K.depth.width / 4, qh = K.depth.height / 4;
-    uint32_t hw = K.depth.width / 2, hh = K.depth.height / 2;
-
+    if (!K.gbuf || K.mode != MODE_XEGTAO || K.ran || count > 6) return 0;
     if (!K.has_proj) {
-        if (!K.ran && ex->pass_ncolor == 1 && !ex->depth.image && ex->color[0].image &&
-            ex->color[0].format == VK_FORMAT_R8_UNORM && ex->color[0].width == hw && ex->color[0].height == hh &&
-            !ex->color[0].is3d) {
+        if (half_ao(ex)) {
             static int warned;
             if (!warned++) rt_log("vk: XeGTAO: skipped AO pass (camera projection not captured from G-buffer c3)");
         }
@@ -537,24 +559,10 @@ int vk_ao_draw(VkExec *ex, int count) {
     }
 
     // Skip XC3's 8 quarter-res TSSAO intermediate passes (P0192..P0197, P0216..P0217)
-    if (!K.ran && ex->pass_w == qw && ex->pass_h == qh) {
-        int is_tssao_q = 0;
-        if (ex->pass_ncolor == 0 && ex->depth.image && ex->depth.format == VK_FORMAT_D16_UNORM)
-            is_tssao_q = 1;
-        else if (ex->pass_ncolor == 1 && ex->color[0].image &&
-                 (ex->color[0].format == VK_FORMAT_R8_UNORM ||
-                  ex->color[0].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32))
-            is_tssao_q = 1;
-        else if (ex->pass_ncolor == 2 && ex->color[0].image && ex->color[1].image &&
-                 ex->color[0].format == VK_FORMAT_R8_UNORM && ex->color[1].format == VK_FORMAT_R8_UNORM)
-            is_tssao_q = 1;
-        if (is_tssao_q) return 1;
-    }
+    if (quarter_ao(ex)) return !K.tried || K.ok;
 
     // Intercept P0218: final half-res R8_UNORM AO upsample (single R8 color target, no depth target)
-    if (!K.ran && ex->pass_ncolor == 1 && !ex->depth.image && ex->color[0].image &&
-        ex->color[0].format == VK_FORMAT_R8_UNORM && ex->color[0].width == hw && ex->color[0].height == hh &&
-        !ex->color[0].is3d) {
+    if (half_ao(ex)) {
         if (!init()) return 0;
         int was_in_pass = ex->in_pass;
         if (was_in_pass) vk_exec_pass_end(ex);
@@ -579,12 +587,117 @@ int vk_ao_draw(VkExec *ex, int count) {
     return 0;
 }
 
+static void stock_free(int immediate) {
+    VkCtx *c = vk_ctx();
+    if (K.stock_view) {
+        if (immediate) vkDestroyImageView(c->device, K.stock_view, NULL);
+        else vk_defer_view(K.stock_view);
+    }
+    if (K.stock_img) {
+        if (immediate) vmaDestroyImage(c->vma, K.stock_img, K.stock_mem);
+        else vk_defer_image(K.stock_img, K.stock_mem);
+    }
+    K.stock_view = VK_NULL_HANDLE;
+    K.stock_img = VK_NULL_HANDLE;
+    K.stock_mem = NULL;
+    K.stock_w = K.stock_h = 0;
+}
+
+static int ensure_stock_image(VkCommandBuffer cb, uint32_t w, uint32_t h) {
+    if (K.stock_view && K.stock_w == w && K.stock_h == h) return 1;
+    stock_free(0);
+    VkCtx *c = vk_ctx();
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                            .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {w, h, 1}, .mipLevels = 1,
+                            .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    if (vmaCreateImage(c->vma, &ci, &ai, &K.stock_img, &K.stock_mem, NULL) != VK_SUCCESS) return 0;
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = K.stock_img,
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = ci.format,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (vkCreateImageView(c->device, &vi, NULL, &K.stock_view) != VK_SUCCESS) {
+        stock_free(0);
+        return 0;
+    }
+    VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                               .srcStageMask = VK_PIPELINE_STAGE_2_NONE, .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                               .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                               .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .image = K.stock_img, .subresourceRange = vi.subresourceRange};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
+    vkCmdPipelineBarrier2(cb, &di);
+    K.stock_w = w, K.stock_h = h;
+    return 1;
+}
+
+void vk_ao_stock_draw(VkExec *ex, int count) {
+    if (!K.gbuf || K.mode != MODE_TSSAO || K.ran || count > 6) return;
+    if (quarter_ao(ex)) K.stock_quarter = 1;
+    if (K.stock_quarter && half_ao(ex) && !(ex->fbl_mask & 1)) K.stock_pending = ex->color[0].image;
+}
+
+void vk_ao_stock_end(VkExec *ex) {
+    if (!K.stock_pending || K.stock_pending != ex->color[0].image) return;
+    K.stock_pending = VK_NULL_HANDLE;
+    K.ran = 1;
+    int full = K.stock_full && K.has_proj;
+    if ((!full && K.strength == 100) || !init()) return;
+    if (!K.stock_tried) {
+        K.stock_tried = 1;
+        K.p_stock = make_pipe(vk_ctx(), K.lay_ao, tssao_refine_spv, sizeof tssao_refine_spv);
+        if (!K.p_stock) rt_log("vk: TSSAO refinement pipeline unavailable; using the game's AO");
+    }
+    if (!K.p_stock) return;
+    const VkExecTarget *t = &ex->color[0], *z = &K.depth, *g = &K.gbuf1;
+    uint32_t w = full ? z->width : t->width, h = full ? z->height : t->height;
+    VkImageView av = vk_exec_target_view(t->img, t->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT,
+                                        t->level, t->base_layer, 1, 0);
+    VkImageView zv = full ? vk_exec_target_view(z->img, z->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT,
+                                               z->level, z->base_layer, 1, 0) : av;
+    VkImageView gv = full ? vk_exec_target_view(g->img, g->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT,
+                                               g->level, g->base_layer, 1, 0) : av;
+    VkCommandBuffer cb = ex->cb;
+    if (!av || !zv || !gv || !ensure_stock_image(cb, w, h)) return;
+
+    // P0218's color writes and the G-buffer depth are both visible before sampling outside the rendering pass.
+    full_barrier(cb);
+    VkDescriptorImageInfo ii[] = {
+        {K.near_mip, av, VK_IMAGE_LAYOUT_GENERAL}, {K.near_mip, zv, VK_IMAGE_LAYOUT_GENERAL},
+        {K.near_mip, gv, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, K.stock_view, VK_IMAGE_LAYOUT_GENERAL},
+    };
+    static const uint32_t slots[] = {0, 1, 3, 4};
+    VkWriteDescriptorSet wr[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        wr[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = slots[i],
+                                       .descriptorCount = 1, .pImageInfo = &ii[i],
+                                       .descriptorType = i == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                                : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
+    }
+    struct { float proj[2], strength; int32_t full; } pc = {{K.proj[0], K.proj[1]}, K.strength / 100.0f, full};
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, K.p_stock);
+    rec_push(K.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, K.lay_ao, 0, 4, wr);
+    vkCmdPushConstants(cb, K.lay_ao, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
+    full_barrier(cb);
+    ex->recorded += 5;
+    vk_exec_draw_new_cb();
+    vk_ao_swap_image = t->image;
+    K.swap_view = K.stock_view;
+    if (++K.stock_frames == 1 || K.stock_frames % 3600 == 0)
+        rt_log("vk: TSSAO: %llu adjusted frames (%ux%u from %ux%u, strength %d%%)",
+               (unsigned long long)K.stock_frames, w, h, t->width, t->height, K.strength);
+}
+
 void vk_ao_swap(VkDescriptorImageInfo *d) {
-    if (K.view[IMG_F]) d->imageView = K.view[IMG_F], d->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    if (K.swap_view) d->imageView = K.swap_view, d->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 }
 
 void vk_ao_frame(void) {
-    K.gbuf = K.has_proj = K.ran = 0;
+    K.gbuf = K.has_proj = K.ran = K.stock_quarter = 0;
+    K.stock_pending = VK_NULL_HANDLE;
+    K.swap_view = VK_NULL_HANDLE;
     vk_ao_swap_image = VK_NULL_HANDLE;
 }
 
@@ -594,9 +707,11 @@ void vk_ao_release(void) {
     if (AO_PROF.pool) vkDestroyQueryPool(c->device, AO_PROF.pool, NULL), AO_PROF.pool = VK_NULL_HANDLE, AO_PROF.on = -1;
     dmip_free(1);
     work_free(1);
+    stock_free(1);
     if (K.p_pre) vkDestroyPipeline(c->device, K.p_pre, NULL);
     if (K.p_main) vkDestroyPipeline(c->device, K.p_main, NULL);
     if (K.p_denoise) vkDestroyPipeline(c->device, K.p_denoise, NULL);
+    if (K.p_stock) vkDestroyPipeline(c->device, K.p_stock, NULL);
     if (K.near_mip) vkDestroySampler(c->device, K.near_mip, NULL);
     if (K.lay_pre) vkDestroyPipelineLayout(c->device, K.lay_pre, NULL);
     if (K.lay_ao) vkDestroyPipelineLayout(c->device, K.lay_ao, NULL);

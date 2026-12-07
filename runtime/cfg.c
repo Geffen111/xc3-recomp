@@ -30,18 +30,19 @@ static int save_ok = 1;                         // the last cfg_save_to wrote (o
 // Every name the runtime reads (and the patch sets in generated/), without the prefix. A file key outside this list is
 // logged as unknown. A new variable goes here too, or its ini key logs a harmless "unknown key" line.
 static const char *const known[] = {
-    "AB", "ANISO", "AO", "APP_POOL", "ASSUME_FOCUS", "ASTC", "ASTC_TIME", "ASYNC_PREEMPT", "AUDIO", "AUDIO_OFF", "AUDIO_PREFILL_MS",
+    "AB", "ANISO", "AO", "AO_TSSAO_QUALITY", "AO_TSSAO_STRENGTH", "AO_XEGTAO_QUALITY", "AO_XEGTAO_STRENGTH",
+    "APP_POOL", "ASSUME_FOCUS", "ASTC", "ASTC_TIME", "ASYNC_PREEMPT", "AUDIO", "AUDIO_OFF", "AUDIO_PREFILL_MS",
     "BACKGROUND_WINDOW", "BETTER_SHADOWS", "BIND_A", "BIND_B", "BIND_DOWN", "BIND_L", "BIND_LCLICK", "BIND_LEFT", "BIND_LSTICK_DOWN", "BIND_LSTICK_LEFT",
     "BIND_LSTICK_RIGHT", "BIND_LSTICK_UP", "BIND_MINUS",
     "BIND_PLUS", "BIND_R", "BIND_RCLICK", "BIND_RIGHT", "BIND_RSTICK_DOWN", "BIND_RSTICK_LEFT", "BIND_RSTICK_RIGHT", "BIND_RSTICK_UP",
     "BIND_SKIP", "BIND_STATS", "BIND_UP", "BIND_X", "BIND_Y",
-    "BIND_ZL", "BIND_ZR", "BLOCK_VIEWS_3D", "CLOTH_REALTIME", "CORE_DIAG", "CRIT", "CRIT_OUT", "CUTSCENE_30", "DESC_TEMPLATE", "DEVICE_PROFILE", "DITHER", "DLSS_PRESET", "DRAW_DISTANCE", "DRAW_DIST_PATCH", "DUMP", "DYNAMIC_RES", "DUMP_BUF", "DUMP_DIR", "DUMP_LOG", "DUMP_ONLY",
-    "EXEFS", "FEEDBACK", "FIX_C0", "FIX_ZERO", "FLIGHT", "FLIGHT_AT", "FLIGHT_DIR", "FLIGHT_FRAMES", "FLIGHT_SPIKE_MS",
+    "BIND_ZL", "BIND_ZR", "BLOCK_VIEWS_3D", "CLOTH_REALTIME", "CORE_DIAG", "CRIT", "CRIT_OUT", "CUTSCENE_30", "CUTSCENE_TUP", "DESC_TEMPLATE", "DEVICE_PROFILE", "DITHER", "DLSS_PRESET", "DRAW_DISTANCE", "DRAW_DIST_PATCH", "DUMP", "DYNAMIC_RES", "DUMP_BUF", "DUMP_DIR", "DUMP_LOG", "DUMP_ONLY",
+    "ENEMY_DISTANCE", "EXEFS", "FEEDBACK", "FIX_C0", "FIX_ZERO", "FLIGHT", "FLIGHT_AT", "FLIGHT_DIR", "FLIGHT_FRAMES", "FLIGHT_SPIKE_MS",
     "FLIGHT_THUMBS", "FPS60", "FPS_LIMIT", "FRAME_GEN", "FRAME_GEN_MULTI", "FG_NO_HUDLESS", "FRAME_QUEUE", "FREEZE_IDLE", "FREE_CORES", "FULLSCREEN", "GATHER_BIAS", "GPL", "GPL_DRAW_BUILD", "GPU", "GPU_TIME_TEST", "GPU_TIME_TEST_SLOT",
     "GPU_INDEX", "GPU_NAME", "GPU_PASSES", "GRASS_DISTANCE", "HDR", "HDR_GAME_NITS", "HDR_GAMMA", "HDR_HIGHLIGHTS", "HDR_PEAK_NITS",
     "HDR_SATURATION", "HDR_UI_NITS", "HIGHFPS_FIX", "IMPROVED_DOF", "INPUT", "INPUT_RECORD", "INPUT_SCRIPT", "LANG", "LIB_PREBUILD",
     "LIB_PREBUILD_KEEP", "LIB_PREBUILD_THREADS", "LIMITER_SKIP", "LOCALE", "LOD_GUARD", "MAX_LOD", "MEMORY", "MENU_LANG", "MENU_TEST", "MENU_TIME",
-    "MENU_TEST_DIR", "MENU_TEST_SET", "MINIMAL_LAYOUT", "MIRROR_GAP", "MOD_ARCHIVE", "MODS", "MOTION", "MOUSE_SENS", "MOVIE_HOST", "MOVIE_PACE", "MOVIE_SKIP",
+"MENU_TEST_DIR", "MENU_TEST_ROW", "MENU_TEST_SET",
     "NO_CA", "NO_DOF", "NO_MOTION_BLUR",
     "ONE_PER_CORE", "OPERATION_MODE", "OUTPUT_RES", "PAD_LAYOUT", "PATCH_OUTPUT", "PATCH_SCENE", "PERF_OVERLAY", "PERF_SLOW_MS", "PICTURE_FIT", "PIPELINE_CACHE", "PIPE_MEMO", "PIPE_PREBUILD", "PIPE_SKIP", "PIPE_SYNC", "PIPE_WAIT",
     "PREWARM_XLATE", "PROBE_MOVIE", "PROBE_MOVIE_SHOT", "PROFILE", "PROFILE_CHAINS", "PROFILE_DIR", "PROFILE_FRAMES",
@@ -49,10 +50,10 @@ static const char *const known[] = {
     "REFLEX", "RENDER_SCALE", "REPLAY_ASYNC", "RES_BUFFER",
     "REPLAY_CHECK", "RESOLVE_CHECK", "ROMFS", "ROMFS_INDEX", "ROMFS_MMAP", "ROMFS_MODS", "ROMFS_PATCHES",
     "ROMFS_PROOF_DIR", "ROMFS_VERIFY", "RUMBLE", "RUMBLE_CURVE", "RUMBLE_STRENGTH", "RUMBLE_TRIGGERS", "SHADER_CACHE",
-    "SHADER_MEMO", "SHARED_FONTS", "SHARPNESS", "SHOTS", "SHOTS_DIR", "SHOTS_FULL", "SPEED_PROBE", "SPIN", "SPIN_HANDOFF_US", "SPLIT_DRAWS", "SUBMIT_WAIT", "SPLIT_US", "SWKBD_ANSWER",
+    "SCENE_SHARPNESS", "SHADER_MEMO", "SHADOW_DISTANCE", "SHADOW_FULL_MASK", "SHADOW_PATCH", "SHADOW_RES", "SHARED_FONTS", "SHARPNESS", "SHOTS", "SHOTS_DIR", "SHOTS_FULL", "SPEED_PROBE", "SPIN", "SPIN_HANDOFF_US", "SPLIT_DRAWS", "SUBMIT_WAIT", "SPLIT_US", "SWKBD_ANSWER",
     "SWKBD_TEST", "TEST_PREPARE_SHADERS", "TEX_ALIAS", "TEX_MEMO", "TIMER_1MS", "TOUR", "TOUR_COUNT", "TOUR_FROM", "TOUR_OUT", "TOUR_START", "TOUR_WAIT", "TRACE", "TUP_BYPASS", "TUP_DEBUG", "TUP_DEBUG_VIEW", "TUP_HALTON", "TUP_JITTER", "UBO_SNAPSHOT", "UI_FIT", "UPSCALER", "VK_DYN_A2C", "VK_DYN_VERTEX", "VK_NO_FLOAT64",
     "VK_PRESENT", "VK_RECORDER", "VRR", "VK_SSBO_ALIGN", "VK_SUBGROUP", "VK_SUBGROUP_PIN", "VK_VALIDATION", "VOLUME", "VRAM_HEADROOM", "VRAM_LIMIT", "VS_OUTS",
-    "WINDOW_SIZE", "XLATE", "XLATE_ID", "XLATE_PROCS", "ZSTD_CHECK", "ZSTD_NATIVE",
+    "WINDOW_FILTER", "WINDOW_SHARPNESS", "WINDOW_SIZE", "XLATE", "XLATE_ID", "XLATE_PROCS", "ZSTD_CHECK", "ZSTD_NATIVE",
 };
 
 // The xc3.ini section a key cfg_set may write goes to when the file lacks it (xc3.ini.example's sections).
@@ -61,13 +62,18 @@ static const struct { const char *key, *section; } sections[] = {
     {"REALTIME", "frame rate"}, {"CLOTH_REALTIME", "frame rate"}, {"HIGHFPS_FIX", "frame rate"},
     {"FULLSCREEN", "display"}, {"WINDOW_SIZE", "display"}, {"PERF_OVERLAY", "display"}, {"VK_PRESENT", "display"}, {"VRR", "display"},
     {"GPU_INDEX", "display"}, {"OUTPUT_RES", "display"}, {"RENDER_SCALE", "display"}, {"DYNAMIC_RES", "display"}, {"UPSCALER", "display"},
-    {"SHARPNESS", "display"}, {"DLSS_PRESET", "display"}, {"REFLEX", "display"}, {"PICTURE_FIT", "display"}, {"UI_FIT", "display"}, {"FRAME_GEN", "display"}, {"FRAME_GEN_MULTI", "display"},
+    {"WINDOW_FILTER", "display"}, {"WINDOW_SHARPNESS", "display"}, {"SCENE_SHARPNESS", "display"},
+    {"DLSS_PRESET", "display"}, {"REFLEX", "display"},
+    {"PICTURE_FIT", "display"}, {"UI_FIT", "display"}, {"FRAME_GEN", "display"}, {"FRAME_GEN_MULTI", "display"},
     {"DEVICE_PROFILE", "display"}, {"HDR", "display"}, {"HDR_PEAK_NITS", "display"}, {"HDR_GAME_NITS", "display"},
     {"HDR_UI_NITS", "display"}, {"HDR_HIGHLIGHTS", "display"}, {"HDR_SATURATION", "display"}, {"HDR_GAMMA", "display"},
-    {"ANISO", "graphics"}, {"AO", "graphics"}, {"DITHER", "graphics"},
+    {"ANISO", "graphics"}, {"MIP_BIAS", "graphics"}, {"AO", "graphics"}, {"DITHER", "graphics"}, {"CUTSCENE_TUP", "graphics"},
+    {"AO_TSSAO_QUALITY", "graphics"}, {"AO_XEGTAO_QUALITY", "graphics"},
+    {"AO_TSSAO_STRENGTH", "graphics"}, {"AO_XEGTAO_STRENGTH", "graphics"},
     {"MAX_LOD", "graphics mods"}, {"BETTER_SHADOWS", "graphics mods"}, {"NO_CA", "graphics mods"},
     {"NO_MOTION_BLUR", "graphics mods"}, {"NO_DOF", "graphics mods"}, {"IMPROVED_DOF", "graphics mods"},
-    {"DRAW_DISTANCE", "graphics mods"}, {"GRASS_DISTANCE", "graphics mods"},
+    {"DRAW_DISTANCE", "graphics mods"}, {"ENEMY_DISTANCE", "graphics mods"}, {"GRASS_DISTANCE", "graphics mods"},
+    {"SHADOW_RES", "graphics mods"}, {"SHADOW_DISTANCE", "graphics mods"},
     {"MENU_LANG", "language"}, {"LANG", "language"}, {"OPERATION_MODE", "language"},
     {"MOD_ARCHIVE", "files"},
     {"VOLUME", "audio"},
@@ -100,9 +106,13 @@ static const CfgMeta metas[] = {
     {"FULLSCREEN", "0", "0|1", LIVE}, {"WINDOW_SIZE", "1920x1080", NULL, LIVE},
     {"VK_PRESENT", "mailbox", "mailbox|fifo|immediate", LIVE}, {"VRR", "0", "0|1", LIVE}, {"GPU_INDEX", "", NULL, RESTART},
     {"PERF_OVERLAY", "off", "off|fps|full", LIVE},
-    {"OUTPUT_RES", "1920x1080", NULL, RESTART}, {"RENDER_SCALE", "game", "game|33|50|58|67|75|100", RESTART},
+    {"OUTPUT_RES", "1920x1080", NULL, RESTART},
+    {"RENDER_SCALE", "game", "game|33|50|58|67|75|100|125|150|175|200", LIVE},
     {"DYNAMIC_RES", "0", "0|1", LIVE},
-    {"UPSCALER", "fsr", "fsr|bilinear|fsr3|dlss|dlaa|cmaa2", LIVE}, {"SHARPNESS", "80", "0..100", LIVE},
+    {"UPSCALER", "tmaa", "tmaa|cmaa2|fsr3|dlss", LIVE},
+    {"WINDOW_FILTER", "fsr", "fsr|bilinear", LIVE},
+    {"WINDOW_SHARPNESS", "80", "0..100", LIVE}, {"SCENE_SHARPNESS", "80", "0..100", LIVE},
+    {"SHARPNESS", "80", "0..100", LIVE},   // included in Reset for configs written before the split
     {"DLSS_PRESET", "default", "default|k|j|l|m", LIVE}, {"REFLEX", "1", "0|1|2", LIVE},
     {"FRAME_GEN", "off", "off|dlss|fsr", RESTART}, {"FRAME_GEN_MULTI", "2", "2|3|4|5|6", LIVE},
     {"HDR", "0", "0|1", RESTART}, {"HDR_PEAK_NITS", "1000", "400..4000", LIVE}, {"HDR_GAME_NITS", "203", "80..500", LIVE},
@@ -112,16 +122,23 @@ static const CfgMeta metas[] = {
     {"DEVICE_PROFILE", "auto", "auto|desktop|deck", RESTART},
     // Graphics
     {"ANISO", "game", "game|2|4|8|16", LIVE},
-    {"AO", "original", "original|light|medium|strong", LIVE},
+    {"MIP_BIAS", "0.0", "-2.0..0.0", LIVE},
+    {"AO", "tssao", "tssao|xegtao", LIVE},
+    {"AO_TSSAO_QUALITY", "original", "original|full", LIVE}, {"AO_TSSAO_STRENGTH", "100", "0..200", LIVE},
+    {"AO_XEGTAO_QUALITY", "medium", "low|medium|high|ultra", LIVE}, {"AO_XEGTAO_STRENGTH", "100", "0..200", LIVE},
     {"DITHER", "1", "0|1", LIVE},
-    {"BETTER_SHADOWS", "1", "0|1", RESTART},
+    {"CUTSCENE_TUP", "1", "0|1", LIVE},
+    {"BETTER_SHADOWS", "0", "0|1", LIVE},
     {"NO_CA", "1", "0|1", RESTART},
-    {"NO_MOTION_BLUR", "1", "0|1", RESTART},
-    {"NO_DOF", "0", "0|1", RESTART},
-    {"IMPROVED_DOF", "0", "0|1", RESTART},
-    {"MAX_LOD", "1", "0|1", RESTART},
-    {"DRAW_DISTANCE", "1.0", "0.5..4.0", RESTART},
-    {"GRASS_DISTANCE", "1.0", "0.5..2.5", RESTART},
+    {"NO_MOTION_BLUR", "1", "0|1", LIVE},
+    {"NO_DOF", "0", "0|1", LIVE},
+    {"IMPROVED_DOF", "0", "0|1", LIVE},
+    {"MAX_LOD", "1", "0|1", LIVE},
+    {"DRAW_DISTANCE", "1.0", "0.5..10.0", LIVE},
+    {"ENEMY_DISTANCE", "1.0", "0.5..3.0", LIVE},
+    {"GRASS_DISTANCE", "1.0", "0.5..10.0", LIVE},
+    {"SHADOW_RES", "1", "1|2|4", RESTART},
+    {"SHADOW_DISTANCE", "1.0", "1.0..4.0", LIVE},
     // Game
     {"FPS_LIMIT", "60", "30|40|45|60|90|120|144|165|240|360|display", LIVE}, {"FPS60", "1", "0|1", LIVE}, {"FRAME_QUEUE", "0", "0|1", LIVE},
     {"CUTSCENE_30", "1", "1|mixed|0", RESTART},
@@ -278,13 +295,17 @@ static int profile_of(void) {
 
 const char *cfg_device_profile(void) { return profile_of() ? "deck" : "desktop"; }
 
+static const char *file_get(const char *key) {
+    int n = __atomic_load_n(&n_entries, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++)
+        if (!strcasecmp(entries[i].key, key)) return __atomic_load_n(&entries[i].value, __ATOMIC_ACQUIRE);
+    return NULL;
+}
+
 static const char *raw_get(const char *name) {
     const char *e = getenv(name);
     if (e || strncmp(name, PREFIX, PREFIX_LEN)) return e;
-    int n = __atomic_load_n(&n_entries, __ATOMIC_ACQUIRE);
-    for (int i = 0; i < n; i++)
-        if (!strcasecmp(entries[i].key, name + PREFIX_LEN)) return __atomic_load_n(&entries[i].value, __ATOMIC_ACQUIRE);
-    return NULL;
+    return file_get(name + PREFIX_LEN);
 }
 
 const char *cfg_get(const char *name) {
@@ -302,12 +323,12 @@ unsigned cfg_version(void) { return __atomic_load_n(&version, __ATOMIC_ACQUIRE);
 
 int cfg_from_env(const char *name) { return getenv(name) != NULL; }
 
-void cfg_set(const char *name, const char *value) {
-    if (strncmp(name, PREFIX, PREFIX_LEN) || !value) return;
-    char key[64];
-    snprintf(key, sizeof key, "%s", name + PREFIX_LEN);
-    for (char *p = key; *p; p++) *p = (char)toupper((unsigned char)*p);
-    plat_mutex_lock(&set_lock);
+static int legacy_window_bilinear(const char *up) {
+    return up && !strcmp(up, "bilinear");
+}
+
+// Caller holds set_lock.
+static void set_value(const char *key, const char *value) {
     int i = 0, n = n_entries;
     while (i < n && strcmp(entries[i].key, key)) i++;
     if (i < n) {
@@ -320,6 +341,26 @@ void cfg_set(const char *name, const char *value) {
         entries[n] = (CfgEntry){strdup(key), strdup(value), 1, 0};
         __atomic_store_n(&n_entries, n + 1, __ATOMIC_RELEASE);
     }
+}
+
+void cfg_set(const char *name, const char *value) {
+    if (strncmp(name, PREFIX, PREFIX_LEN) || !value) return;
+    char key[64];
+    snprintf(key, sizeof key, "%s", name + PREFIX_LEN);
+    for (char *p = key; *p; p++) *p = (char)toupper((unsigned char)*p);
+    plat_mutex_lock(&set_lock);
+    const char *old_up = file_get("UPSCALER");
+    if (!strcmp(key, "UPSCALER") && strcmp(value, "fsr") && strcmp(value, "bilinear")) {
+        // Keep the previous window filter when leaving the legacy bilinear upscaler setting.
+        const char *filter = file_get("WINDOW_FILTER");
+        if ((!filter || !*filter) && legacy_window_bilinear(old_up))
+            set_value("WINDOW_FILTER", "bilinear");
+    }
+    int legacy_dlaa = old_up && !strcmp(old_up, "dlaa");
+    if (legacy_dlaa && !strcmp(key, "UPSCALER") && strcmp(value, "dlaa")) set_value("RENDER_SCALE", "100");
+    set_value(key, value);
+    // Release the legacy native preset after publishing the newly chosen scale.
+    if (legacy_dlaa && !strcmp(key, "RENDER_SCALE") && !getenv(PREFIX "UPSCALER")) set_value("UPSCALER", "dlss");
     __atomic_add_fetch(&version, 1, __ATOMIC_RELEASE);
     plat_mutex_unlock(&set_lock);
 }
@@ -382,7 +423,22 @@ const CfgMeta *cfg_meta_at(int i) { return i >= 0 && (size_t)i < sizeof metas / 
 
 const char *cfg_value(const char *name) {
     const char *e = cfg_get(name);
-    if (e && *e) return e;
+    if (!strcmp(name, PREFIX "RENDER_SCALE")) {
+        const char *up = cfg_get(PREFIX "UPSCALER");
+        if (up && !strcmp(up, "dlaa")) return "100";
+    }
+    if (e && *e) {
+        if (!strcmp(name, PREFIX "UPSCALER")) {
+            if (!strcmp(e, "fsr") || !strcmp(e, "bilinear")) return "tmaa";
+            if (!strcmp(e, "dlaa")) return "dlss";
+        }
+        return e;
+    }
+    if (!strcmp(name, PREFIX "WINDOW_FILTER") && legacy_window_bilinear(cfg_get(PREFIX "UPSCALER"))) return "bilinear";
+    if (!strcmp(name, PREFIX "WINDOW_SHARPNESS") || !strcmp(name, PREFIX "SCENE_SHARPNESS")) {
+        const char *legacy = cfg_get(PREFIX "SHARPNESS");
+        if (legacy && *legacy) return legacy;
+    }
     const CfgMeta *m = cfg_meta(name);
     if (!m) rt_fatal("cfg: %s has no row in the settings table", name);
     return m->def;

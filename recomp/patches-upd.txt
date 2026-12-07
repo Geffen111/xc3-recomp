@@ -131,10 +131,24 @@ set modfiles XC3_MOD_ARCHIVE 1
 site modfiles main 12577b8 d37df129 d37df129 @call:f20
 
 # Graphics mods (ported from v2.2.0/v2.2.1 .pchtxt, runtime-toggleable via xc3.ini / env vars, zero code caves):
+# Max LOD only changes detail selection. The projected bounds at f1f0e4 also drive visibility
+# and streaming. Keep them intact, including the zero-area result and the camera-inside test.
 set lod XC3_MAX_LOD 1
-site lod main f1f138 1e26a422 1e2620c0
-site lod main f1f148 1e26a402 1e2620c0
-site lod main f1f158 1e26a442 1e2620c0
+# Only multi-mesh groups with positive projected area get the close-up area. Single parts keep their authored
+# visibility threshold. The selector still checks the model's allowed LOD and transition flags.
+site lod main f9c778 bd401ea2 bd401ea2 b9400a70 51000610 1e270204 0ea08884 1e261005 0ea0c846 0e261c84 2ea41ca2
+site lod main f9c864 bd401ea2 bd401ea2 b9400a70 51000610 1e270204 0ea08884 1e261005 0ea0c846 0e261c84 2ea41ca2
+# A map record is {metadata, radius, mesh id}. Use the outer radius for ordinary meshes in
+# selection AND fading. A negative id denotes a child hierarchy. Keep those transitions and
+# zero-radius records authored. A shorter terminal radius cannot shrink a valid mesh range. The terrain renderer still walks its mesh residency mask.
+# w28 - current index is the number of records remaining, including this one.
+site lod main fb4bdc bc5fc309 bc5fc309 4b17038f 510005f1 52800190 9bb06230 bc5fc206 b9400211 b9400310 2a100231 1e270227 2ea088e7 0ea0c925 0e251ce7 1e2968c6 2ea71cc9
+site lod main f25bac bc5fc329 bc5fc329 4b18038f 510005f1 52800190 9bb06630 bc5fc206 b9400211 b9400330 2a100231 1e270227 2ea088e7 0ea0c925 0e251ce7 1e2968c6 2ea71cc9
+# The terrain visibility prepass marks the first mesh separately. Read the record count with
+# the first index, clamping an empty range to the single record already read by the game.
+site lod main fb49c0 bd4005e1 bd4005e1 b9405e24 f9401a85 8b040ca4 b9400485 510004a5 0aa57ca5 110004a5 510004b1 52800190 9bb03630 bc5fc206 b9400211 b94001b0 2a100231 1e270227 2ea088e7 0ea0c825 0e251ce7 1e2168c6 2ea71cc1
+# The secondary terrain draw uses the same radius and residency rule as the main pass.
+site lod main fb6ebc bc5fc122 bc5fc122 51000571 52800190 9bb02630 bc5fc206 b9400211 b9400130 2a100231 1e270227 2ea088e7 0ea0c845 0e251ce7 1e2268c6 2ea71cc2
 
 set shadows XC3_BETTER_SHADOWS 1
 site shadows main fc0484 2d5486a0 52a87688 52a86689 1e270100 1e270121
@@ -153,17 +167,159 @@ set improved_dof XC3_IMPROVED_DOF 1
 site improved_dof main f6e410 1e2c1009 1e2703e9
 site improved_dof main f6e5a4 1e3e1002 1e3c1002
 
-# draw_dist (XC3_DRAW_DISTANCE, XC3_GRASS_DISTANCE, patches.c): extend prop/foliage, grass, and Euclidean model draw
-# distances via runtime floats on the patch page (+0x80 prop dist_sq scale 1/M^2, +0x84 model dist scale M,
-# +0x88 grass dist scale G, +0x8c dynamic grass tile radius scale min(G, 2.0)), and expand the grass scratch arena
-# (+0xb160: 192 KiB -> 2 MiB) and dynamic grass tile cache (+0x138: 2.75 MiB -> 8 MiB) at main+0xf40680 so higher
-# foliage distances never overflow.
+# draw_dist (patches.c): geometry distance supplies the map's squared-distance scale (+0x80) and
+# model radius (+0x84). Grass distance supplies the grass range and tile radius (+0x88/+0x8c).
+# Enemy distance supplies the enemy/NPC budget (+0xa0, 70..210), inverse squared range (+0xa4,
+# horizontal spawner test and projected-area cutoff), and inverse range (+0xa8, LodComponent
+# and vertical spawner test). The CPU/GPU heaps and grass arenas expand for the extra objects:
+# - main+0x4ff028: Heap 2 graphics/scene CPU metadata (4 MiB -> 16 MiB, from Heap 6 surplus)
+# - main+0x4ff090: Heap 4 gameplay/actor/enemy heap (40 MiB -> 128 MiB, 25 MiB -> 113 MiB net)
+# - main+0x19660..0x1a160: physics contact-tracker pool (512 -> 2048 entries; relocates entries[2049] to +0x3600 and
+#   free_stack[2049] to +0xf618 inside an expanded 0x20000-byte struct, leaving +0x0000..+0x35bf intact, preventing the
+#   vanilla unguarded free_count underflow/OOB smash and main+0x18e58 NULL crash when >512 colliders are active)
+# - main+0xed94ac..ed94ec: per-frame double-buffered GPU instance buffer (512 -> 4096 batches, 512 KiB -> 4 MiB/frame,
+#   f_7000f96b68) and param buffer (2048 -> 8192 slots = 256 KiB/frame, f_7000f91e88) so high draw distances never
+#   overwrite the other frame's live GPU instance data
+# - main+0x111a4: master GPU heap (470 MiB -> 560 MiB, +90 MiB)
+# - main+0xe98d5c: GPU buffer pool 0x488 (50 MiB -> 130 MiB, +80 MiB)
+# - main+0xf482d8/f48318: shared per-frame dynamic GPU vertex/instance ring buffer (6 MiB -> 64 MiB = 32 MiB/frame,
+#   ~1.2M grass blades/frame) and dynamic constant ring buffer (3 MiB -> 16 MiB = 8 MiB/frame)
+# - main+0xf40680..f40710: dynamic grass arena (2.96 MiB -> 72.26 MiB: visited-tile bitset 8 KiB -> 256 KiB for
+#   5-LOD grids up to 3.2 km radius, tile cache 2.75 MiB -> 64 MiB, scratch 192 KiB -> 8 MiB)
+# - main+0xf0be78/f0e504/f0e524/f0eac8/f0eae8: saturate uint16 grass draw counts at 65535 instead of wrapping
 set draw_dist XC3_DRAW_DIST_PATCH 1
 site draw_dist main f252dc 0e20d420 0e20d420 @page:x9 bd408121 1e210800
 site draw_dist main f25ad0 0e20d420 0e20d420 @page:x9 bd408121 1e210800
 site draw_dist main fb4798 0e20d420 0e20d420 @page:x9 bd408121 1e210800
 site draw_dist main fb48cc 0e20d420 0e20d420 @page:x9 bd408121 1e210800
+site draw_dist main fb49bc 0e20d420 0e20d420 @page:x16 bd408201 1e210800
 site draw_dist main fb4ab8 0e20d420 0e20d420 @page:x9 bd408121 1e210800
+site draw_dist main fb6ea8 0e21d441 0e21d441 @page:x14 bd4081c2 1e220821
+site draw_dist main 37898 bd40c662 @page:x8 bd40a902 1e220800 bd40c662
+# Scale the horizontal distance before the close-range cone bypass and the outer-radius test.
+site draw_dist main 4d97b0 0e26d4a2 0e26d4a2 @page:x8 bd40a510 1e300842
+site draw_dist main 4d9820 2d411664 @page:x8 bd40a904 1e240821 2d411664
+# Projected area falls with distance squared. Apply the scale after the model-class cutoff is selected.
+site draw_dist main f1596c 1e210c41 1e210c41 @page:x12 bd40a582 1e220821
+site draw_dist main bd12f4 528008ca @page:x10 b940a14a @call:f60
+site draw_dist main bd1338 7101191f @page:x16 b940a210 6b10011f
+# PopBudgetManager has packed {generation:24, slot:8} handles (ff = invalid). 254 slots
+# keep the pairwise free-list initialization even. Records occupy [0x20,0x4f80), followed
+# by the sorted indices, free list and player position. Allocate, initialize, recycle,
+# sort and destroy the same layout for the manager's entire lifetime.
+site draw_dist main 449d54 52852c00 528a3800
+site draw_dist main bd0e54 52850409 5289f009
+site draw_dist main bd0ecc f914527f f928427f
+site draw_dist main bd0ed0 f914967f f928c67f
+site draw_dist main bd0ed4 b929327f 9140166b b901917f
+site draw_dist main bd0edc b9294268 9140166b b901a168
+site draw_dist main bd0ee0 b9294669 9140166b b901a569
+site draw_dist main bd0ee8 b9294a6a 9140166b b901a96a
+site draw_dist main bd0eec b9295268 9140166b b901b168
+site draw_dist main bd0ef0 b9295669 9140166b b901b569
+site draw_dist main bd0ef4 b9295a6a 9140166b b901b96a
+site draw_dist main bd0f10 f954940a f968c40a
+site draw_dist main bd0f14 52851509 528a1109
+site draw_dist main bd0f24 f954940a f968c40a
+site draw_dist main bd0f34 7102011f 7103f91f
+site draw_dist main bd0f38 f914940a f928c40a
+site draw_dist main bd0f40 f954940a f968c40a
+site draw_dist main bd0f48 f914940a f928c40a
+site draw_dist main bd0fac 52852808 528a3408
+site draw_dist main bd0fb8 52850408 5289f008
+site draw_dist main bd0fc0 f9545268 f9684268
+site draw_dist main bd0fe0 528503e8 5289efe8
+site draw_dist main bd1018 f9545268 f9684268
+site draw_dist main bd1088 3dca5261 3dd46a61
+site draw_dist main bd1254 f9549668 f968c668
+site draw_dist main bd1260 5285150a 528a110a
+site draw_dist main bd1268 f9549668 f968c668
+site draw_dist main bd1270 f9149668 f928c668
+site draw_dist main bd1274 f9545268 f9684268
+site draw_dist main bd12b4 f9545268 f9684268
+site draw_dist main bd12bc f9145268 f9284268
+site draw_dist main bd12ec f9545269 f9684269
+site draw_dist main bd12f8 528503ec 5289efec
+site draw_dist main bd13b8 f9549408 f968c408 @call:f90
+site draw_dist main bd13c8 5285150a 528a110a
+site draw_dist main bd13d8 f9149408 f928c408
+site draw_dist main bd13e0 b9693268 9140166b b9419168
+site draw_dist main bd13f4 b9293268 9140166b b9019168
+site draw_dist main bd1454 3dca5261 3dd46a61
+site draw_dist main bd1480 b9693269 9140166b b9419169
+site draw_dist main bd1488 52850408 5289f008
+site draw_dist main bd1490 f9545268 f9684268
+site draw_dist main bd1514 f9545268 f9684268
+site draw_dist main bd151c f9145268 f9284268
+site draw_dist main bd1520 b9693268 9140166b b9419168
+site draw_dist main bd1e38 52850309 5289ef09
+site draw_dist main bd1e40 f914501f f928401f
+site draw_dist main bd1e4c 9284fff5 9289ebf5
+site draw_dist main bd1e50 f914941f f928c41f
+site draw_dist main bd1eb4 52850309 5289ef09
+site draw_dist main bd1ebc f914501f f928401f
+site draw_dist main bd1ec8 9284fff5 9289ebf5
+site draw_dist main bd1ecc f914941f f928c41f
+site draw_dist main 4ff028 52a00801 52a02001
+site draw_dist main 4ff090 52a05001 52a10001
+site draw_dist main 1289ed4 b940cb08 b940cb08 @call:f50
+site draw_dist main 19660 5286b800 52a00040
+site draw_dist main 17a24 52860a88 529ea588
+site draw_dist main 17a2c 92804009 92810009
+site draw_dist main 17a34 1108052a 1120052a
+site draw_dist main 17a3c 1108092b 1120092b
+site draw_dist main 17a54 52804008 52810008
+site draw_dist main 17a6c 79027a7f 91400e68 790c291f
+site draw_dist main 17a70 b9013a7f b936127f
+site draw_dist main 17b38 79427668 91400e68 794c2508
+site draw_dist main 17b48 9104a269 91400e69 91180129
+site draw_dist main 17b64 52862888 529ec388
+site draw_dist main 17b6c 92804009 92810009
+site draw_dist main 17b70 79027a7f 91400e6a 790c295f
+site draw_dist main 17b74 b9013a7f b936127f
+site draw_dist main 17b7c 1108052a 1120052a
+site draw_dist main 17b84 1108092b 1120092b
+site draw_dist main 17b9c 52804008 52810008
+site draw_dist main 1837c 79427408 91400c08 794c2508
+site draw_dist main 1838c 9104a017 91400c17 911802f7
+# Check capacity before allocating/linking an optional contact. Both predicate calls feed
+# the native exit for an actor that needs no tracker entry.
+site draw_dist main 18a30 94001009 @call:f70
+site draw_dist main 18a50 94001001 @call:f70
+site draw_dist main 18a84 9104a268 91400e68 91180108
+site draw_dist main 18a98 5286030b 5298030b
+site draw_dist main 18ac0 79427a69 91400e69 794c2929
+site draw_dist main 18ad4 79427268 91400e68 794c2108
+site draw_dist main 18ad8 79027a6a 91400e69 790c292a
+site draw_dist main 18b38 9104a018 91400c18 91180318
+site draw_dist main 18cf4 79427408 91400c08 794c2508
+site draw_dist main 18d00 9104a015 91400c15 911802b5
+site draw_dist main 18e04 52862888 529ec388
+site draw_dist main 18e0c 92804009 92810009
+site draw_dist main 18e10 79027a7f 91400e6a 790c295f
+site draw_dist main 18e14 b9013a7f b936127f
+site draw_dist main 18e1c 1108052a 1120052a
+site draw_dist main 18e24 1108092b 1120092b
+site draw_dist main 18e3c 52804008 52810008
+site draw_dist main 19138 79427689 91400e89 794c2529
+site draw_dist main 19144 9104a288 91400e88 91180108
+site draw_dist main 1929c 79427408 91400c08 794c2508
+site draw_dist main 192bc 9104a268 91400e68 91180108
+site draw_dist main 19300 5286280b 529ec30b
+site draw_dist main 1a0e8 79427668 91400e68 794c2508
+site draw_dist main 1a0f8 9104a269 91400e69 91180129
+site draw_dist main 1a114 52862888 529ec388
+site draw_dist main 1a11c 92804009 92810009
+site draw_dist main 1a120 79027a7f 91400e6a 790c295f
+site draw_dist main 1a124 b9013a7f b936127f
+site draw_dist main 1a12c 1108052a 1120052a
+site draw_dist main 1a134 1108092b 1120092b
+site draw_dist main 1a160 52804009 52810009
+site draw_dist main ed94ac 52804002 52820002
+site draw_dist main ed94b0 52a00103 52a00803
+site draw_dist main ed94b4 52804004 52820004
+site draw_dist main ed94b8 52840005 52900005
+site draw_dist main ed94ec 52810002 52840002
 site draw_dist main f066bc bd400d00 bd400d00 @page:x8 bd408901 1e210800
 site draw_dist main f066fc bd400d00 bd400d00 @page:x8 bd408901 1e210800
 site draw_dist main f0c0e8 bd400d00 bd400d00 @page:x8 bd408901 1e210800
@@ -172,13 +328,27 @@ site draw_dist main f0c2ac bd40074a bd40074a @page:x8 bd408900 1e20094a
 site draw_dist main f0c6a0 bd40074a bd40074a @page:x8 bd408900 1e20094a
 site draw_dist main f06c0c bd400908 bd400908 @page:x9 bd408d20 1e200908
 site draw_dist main f06d14 bd400908 bd400908 @page:x9 bd408d20 1e200908
+site draw_dist main f0a6f0 1e270188 1e270188 @page:x12 bd408d89 1e290908
+site draw_dist main f06adc f900b405 f900b405 @call:f40
 site draw_dist main f9c488 bd401101 bd401101 @page:x8 bd408502 1e220821
 site draw_dist main f9c4d0 bd401101 bd401101 @page:x8 bd408502 1e220821
-site draw_dist main f40684 72a005e1 72a01401
-site draw_dist main f406a8 914b0809 91600809
-site draw_dist main f406b8 914bc808 91680808
-site draw_dist main f406c4 72a005e8 72a01408
-site draw_dist main f40710 52a0058a 52a0100a
+site draw_dist main 111a4 52a3ac08 52a46008
+site draw_dist main e98d5c d2a06408 d2a10408
+site draw_dist main f482d8 b9400101 52a08001
+site draw_dist main f48318 b9400101 52a02001
+site draw_dist main f40680 528b4401 52874401
+site draw_dist main f40684 72a005e1 72a09081
+site draw_dist main f406a0 91400808 91410008
+site draw_dist main f406a8 914b0809 d2a08089 8b090009
+site draw_dist main f406b8 914bc808 d2a09088 8b080008
+site draw_dist main f406c0 5287c008 5283c008
+site draw_dist main f406c4 72a005e8 72a09088
+site draw_dist main f40710 52a0058a 52a0800a
+site draw_dist main f0be78 0b080148 0b080148 4b4843ea 2a8a7d08
+site draw_dist main f0e504 7900010a 4b4a43ec 2a8c7d4c 7900010c
+site draw_dist main f0e524 79000149 4b4943eb 2a8b7d2b 7900014b
+site draw_dist main f0eac8 7900018e 4b4e43f0 2a907dd0 79000190
+site draw_dist main f0eae8 790001cd 4b4d43ef 2a8f7daf 790001cf
 
 # tup_jitter (XC3_TUP_HALTON, vk_tup.c): replace XC3's 2-phase diagonal gameplay camera jitter (+/-0.25 px from
 # x19+0xb40) with a scale-appropriate Halton(2,3) sequence when a temporal upscaler (FSR 3 / DLSS / DLAA) is active.
@@ -187,3 +357,31 @@ site draw_dist main f40710 52a0058a 52a0100a
 # +0xd90/+0xd94 pixel jitter. Returns without touching s0/s1 when XC3_UPSCALER is off (bilinear / fsr).
 set tup_jitter XC3_TUP_HALTON 1
 site tup_jitter main eb7e1c f9454909 f9454909 @call:f30
+
+# shadow_ctl (XC3_SHADOW_PATCH, patches.c): scale directional shadow map cascades, character shadow distance, prop
+# shadow-caster radius cutoffs, and deferred shadow resolve PCF/texel-size uniforms via patch page +0x90..+0x98:
+# - +0x90: float shadow_res_scale (1.0 / 2.0 / 4.0, boot, matches vk_shadow_res_scale() in vk_texture.c)
+# - +0x94: float shadow_dist_scale (1.0..4.0, live from XC3_SHADOW_DISTANCE)
+# - +0x98: float shadow_cull_inv (1.0 / shadow_dist_scale, live)
+# Cascade 0/1/2 world-space half-extents (f_7000f5b8d0, main+0xf5bca4/f5bda4/f5bea4) trigger XC3's built-in tile
+# rebuild automatically when changed by >= 0.01. Character shadow max distance is at main+0xf772fc. Prop shadow-caster
+# radius cutoffs (20.0 for cascade 2, 2.0 for cascade 1) are at main+0xf1a974/f1a980/f1ac7c. Deferred shadow resolve
+# PCF offsets (gOfs1, gOfs2), gShwTexSize[0..7], and fallback character-only PCF are at main+0xf56ec0/f56f24/f571c8/f57e08.
+set shadow_ctl XC3_SHADOW_PATCH 1
+site shadow_ctl main f5bca4 bd4372a2 bd4372a2 @page:x10 bd409544 1e240842
+site shadow_ctl main f5bda4 bd4376a2 bd4376a2 @page:x10 bd409544 1e240842
+site shadow_ctl main f5bea4 bd437aa2 bd437aa2 @page:x10 bd409544 1e240842
+site shadow_ctl main f772fc bd02f000 @page:x10 bd409541 1e210800 bd02f000
+site shadow_ctl main f1a974 1e269001 1e269001 @page:x9 bd409922 1e220821
+site shadow_ctl main f1a980 1e201001 1e201001 @page:x9 bd409922 1e220821
+site shadow_ctl main f1ac7c 1e201001 1e201001 @page:x9 bd409922 1e220821
+site shadow_ctl main f56ec0 5e21d800 5e21d800 @page:x9 bd409122 1e220800
+site shadow_ctl main f56f24 5e21d821 5e21d821 @page:x9 bd409123 1e230821
+site shadow_ctl main f571c8 bc16c3a0 bc16c3a0 @page:x8 bd409102 ad400440 4f829000 4f829021 ad000440
+site shadow_ctl main f57e08 bd480100 bd480100 @page:x9 bd409123 1e230800
+
+# shadow_mask (XC3_SHADOW_FULL_MASK, patches.c): force f_7000f55814 to return 0 (mov w8, #0 -> cmp #1 -> cmp #0 ->
+# cset w0, ne -> 0) so XC3 uses its built-in full-res screen-space shadow receive buffer instead of the half-res buffer.
+# Switched on at boot by patches.c whenever XC3_SHADOW_RES > 1.
+set shadow_mask XC3_SHADOW_FULL_MASK 0
+site shadow_mask main f55814 b9613c08 52800008

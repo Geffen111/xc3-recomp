@@ -92,8 +92,8 @@ Every guest thread is a host thread. XC3 assumes Horizon's scheduler: three appl
 - Pipelines: `VK_EXT_graphics_pipeline_library` where the driver has it. Shader stages are compiled ahead into libraries; a draw that meets a new state links them at once (fast link), and an optimised pipeline replaces the linked one when a background thread finishes it. Pipeline keys seen in play are saved and built at boot. A draw whose pipeline is not ready is skipped when one of its pass's targets was rendered in the previous frame, and waits otherwise, so one-shot passes are never lost; a full-screen draw is skipped as well rather than waiting (`XC3_PIPE_SKIP`); the stage libraries a waiting draw needs are built on idle workers in parallel (`XC3_PIPE_WAIT`). Without the extension, a missing pipeline is built on a worker and the draw waits or is skipped by the same rule.
 - Resolution. Patch sets make the game read its output, swapchain and scene sizes from the patch page
   (MacNativeGames' sites); `resolution.c` sets them from `output_res` and `render_scale` and grows the texture heap
-  and the application pool to match. When the window is larger than the output, `vk_fsr.c` runs AMD FSR 1 (EASU,
-  RCAS) on the present.
+  and the application pool to match. With TMAA or CMAA2 and `window_filter = fsr`, `vk_fsr.c` runs AMD FSR 1 (EASU,
+  RCAS) on the present when the window is larger than the output.
 - Ultrawide. A game resolution wider than 16:9 widens the game's own 3D view (Hor+). The interface is laid out on a
   16:9 canvas, so `nvn_api_cmd.c` narrows each interface element's transform as it is bound, and a clipping pane's
   viewport and scissor, by 16:9 over the frame's aspect (`ui_fit`, `ui_rect`). A layout that stays on one side moves to

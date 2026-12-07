@@ -541,6 +541,11 @@ void vk_exec_resolve_rt(VkExec *ex) {
     ex->pass_ncolor = (uint32_t)n;
     ex->pass_samples = samples ? samples : 1;
     ex->pipe.samples = (uint8_t)ex->pass_samples;
+    uint32_t pscale = (n == 0 && d->image && d->img && d->img->shadow_scale > 1) ? d->img->shadow_scale : 1;
+    if (pscale != ex->pass_scale) {
+        ex->pass_scale = pscale;
+        ex->dirty |= VK_EXEC_DIRTY_VIEWPORT | VK_EXEC_DIRTY_SCISSOR;
+    }
 }
 
 // The attachment view of a target. A registered texture's view lives as long as its image (vk_exec_target_view); any
@@ -759,6 +764,7 @@ void vk_exec_pass_end(VkExec *ex) {
     for (int i = 0; i < 8; i++)
         if (ex->color[i].image) vk_texture_gpu_written(ex->color[i].tex), tfr_note(&ex->color[i], stamp);
     if (ex->depth.image) vk_texture_gpu_written(ex->depth.tex), tfr_note(&ex->depth, stamp);
+    vk_ao_stock_end(ex);
 }
 
 VkCommandBuffer vk_exec_inline_begin(int *reopen) {
@@ -796,8 +802,9 @@ VkBuffer vk_exec_inline_buffer(VkDeviceSize size) {
 VkRect2D vk_exec_scissor(const VkExec *ex) {
     int64_t w = ex->pass_w, h = ex->pass_h;
     if (!ex->has_scissor) return (VkRect2D){{0, 0}, {(uint32_t)w, (uint32_t)h}};
-    int64_t x0 = ex->scissor.x, y0 = ex->scissor.y;
-    int64_t x1 = x0 + ex->scissor.w, y1 = y0 + ex->scissor.h;
+    int64_t sc = ex->pass_scale > 1 ? ex->pass_scale : 1;
+    int64_t x0 = (int64_t)ex->scissor.x * sc, y0 = (int64_t)ex->scissor.y * sc;
+    int64_t x1 = ((int64_t)ex->scissor.x + ex->scissor.w) * sc, y1 = ((int64_t)ex->scissor.y + ex->scissor.h) * sc;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > w) x1 = w;
@@ -816,7 +823,8 @@ static int whole_target(const VkExec *ex, const VkExecTarget *t) {
     if (ex->in_pass || t->is3d || t->blocks || t->width != ex->pass_w || t->height != ex->pass_h) return 0;
     if (!ex->has_scissor) return 1;
     const p_scissor *s = &ex->scissor;
-    return s->x <= 0 && s->y <= 0 && (int64_t)s->x + s->w >= t->width && (int64_t)s->y + s->h >= t->height;
+    int64_t sc = ex->pass_scale > 1 ? ex->pass_scale : 1;
+    return s->x <= 0 && s->y <= 0 && ((int64_t)s->x + s->w) * sc >= t->width && ((int64_t)s->y + s->h) * sc >= t->height;
 }
 
 static void clear_attachment(VkExec *ex, const VkClearAttachment *a) {

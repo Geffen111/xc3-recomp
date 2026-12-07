@@ -96,8 +96,8 @@ void main() {
         return;
     }
 
-    float falloff_range = world_r * 0.615;
-    float falloff_from = world_r * (1.0 - 0.615);
+    float falloff_range = world_r * 0.65;
+    float falloff_from = world_r * 0.35;
     float falloff_mul = -1.0 / max(falloff_range, 1e-4);
     float falloff_add = falloff_from / max(falloff_range, 1e-4) + 1.0;
 
@@ -142,18 +142,23 @@ void main() {
             for (int step_i = 0; step_i < pc.steps; step_i++) {
                 float t = (float(step_i) + noise_step) / float(pc.steps);
                 // Non-linear step distribution concentrates samples near contact creases while reaching wide radii.
-                float dist_px = max(1.0, pow(t, 1.7) * screen_r);
+                float dist_px = max(1.0, t * t * screen_r);
                 vec2 sample_uv = suv + dir_uv * (sgn * dist_px);
                 if (sample_uv.x < 0.0 || sample_uv.x > 1.0 || sample_uv.y < 0.0 || sample_uv.y > 1.0) continue;
 
-                float mip = clamp(floor(log2(dist_px)) - 1.5, 0.0, 3.0);
+                float mip = clamp(floor(log2(dist_px)) - 2.0, 0.0, 3.0);
                 float sz = textureLod(depth_mip, sample_uv, mip).r;
                 vec3 delta = view_pos(sample_uv, sz) - p_c;
                 float d2 = dot(delta, delta);
                 float dlen = sqrt(max(d2, 1e-8));
 
-                // XeGTAO distance falloff prevents dark halos behind foreground grass/actors.
-                float w = clamp(dlen * falloff_mul + falloff_add, 0.0, 1.0);
+                // XeGTAO distance falloff + foreground depth-jump rejection: true crevices have small 3D distance
+                // and modest front depth jump, while a foreground actor/structure floating in front of background
+                // ground has a large front jump and fades cleanly to zero instead of casting a dark halo.
+                float dz_front = max(dot(delta, view_v), 0.0);
+                float eff_dist = dlen + dz_front * 0.5;
+                float w = clamp(eff_dist * falloff_mul + falloff_add, 0.0, 1.0);
+                w *= w;
                 if (w <= 0.0) continue;
 
                 float sh_cos = dot(delta, view_v) / dlen;

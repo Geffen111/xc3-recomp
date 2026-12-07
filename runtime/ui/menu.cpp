@@ -6,10 +6,10 @@
 // da35b83a9611d046a9a681aae668d7085954d37f, MIT, Copyright (c) 2026 Peiikai): dynamic rendering into the swapchain
 // image, an internal descriptor pool, vertex buffers rotated over more frames than are in flight.
 //
-// The look (colours, rounding, the tab bar with L / R and Q / E, the window over a dimmed game) follows
-// SavageWindRecomp's runtime/ui/menu.mm (https://github.com/Revivedx/SavageWindRecomp @
-// 575ad88e02f9a89a9a885d90039d48af33c982f4, MIT, Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors,
-// Copyright (c) 2026 Peiikai); the pages are rows of option_rows.cpp.
+// The look (colours, rounding, the tab bar with L / R and Q / E) follows SavageWindRecomp's runtime/ui/menu.mm
+// (https://github.com/Revivedx/SavageWindRecomp @ 575ad88e02f9a89a9a885d90039d48af33c982f4, MIT, Copyright (c) 2026
+// Revivedx and the Savage Wind Recomp contributors, Copyright (c) 2026 Peiikai). The panel over the right of the window
+// over an undimmed game is this port's; the pages are rows of option_rows.cpp.
 #include <atomic>
 #include <math.h>
 #include <stdio.h>
@@ -31,6 +31,7 @@ extern "C" {
 #include "platform/platform.h"
 #include "sysinfo.h"
 #include "vk_fg.h"
+#include "vk_sl.h"
 #include "ui/menu.h"
 #include "ui_text.h"
 // host.h and vk.h pull in cpu.h, which is C only: the functions the menu needs from them, as declared there.
@@ -38,8 +39,12 @@ void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vk_queue_lock(void);
 void vk_queue_unlock(void);
 void res_sizes(unsigned out[2], unsigned scene[2]);
-int res_scene_whole(void);
-int vk_sl_ready(void);
+void res_render_dimensions(unsigned scene[2]);
+int res_render_scale(void);
+int res_render_scale_limit(void);
+int res_render_scale_pending(void);
+int res_output_pending(void);
+int res_scene_on(void);
 double frame_step_limit_hz(void);
 extern const int rt_game_version;
 extern const char rt_game_name[];   // the game version shown, "2.0.0" (tools/build_game.py)
@@ -183,6 +188,7 @@ static float menu_scale(uint32_t h) { return (h >= 720 ? h : 720) / 1080.0f; }
 static void style_init(ImGuiStyle &s) {
     ImGui::StyleColorsDark(&s);
     s.WindowRounding = 14; s.FrameRounding = 8; s.GrabRounding = 8; s.TabRounding = 8; s.ChildRounding = 10;
+    s.PopupRounding = 8;
     s.WindowPadding = ImVec2(28, 22); s.FramePadding = ImVec2(14, 8); s.ItemSpacing = ImVec2(14, 12);
     s.WindowBorderSize = 0; s.ScrollbarSize = 18;
     ImVec4 *c = s.Colors;
@@ -194,6 +200,10 @@ static void style_init(ImGuiStyle &s) {
     c[ImGuiCol_Button] = ImVec4(0.07f, 0.15f, 0.22f, 1);
     c[ImGuiCol_ButtonHovered] = teal;
     c[ImGuiCol_ButtonActive] = ImVec4(0.10f, 0.50f, 0.64f, 1);
+    c[ImGuiCol_PopupBg] = ImVec4(0.06f, 0.12f, 0.18f, 1);
+    c[ImGuiCol_Header] = ImVec4(0.09f, 0.20f, 0.28f, 1);
+    c[ImGuiCol_HeaderHovered] = teal;
+    c[ImGuiCol_HeaderActive] = ImVec4(0.10f, 0.40f, 0.54f, 1);
     c[ImGuiCol_Tab] = ImVec4(0.06f, 0.12f, 0.18f, 1);
     c[ImGuiCol_TabHovered] = teal;
     c[ImGuiCol_TabSelected] = ImVec4(0.10f, 0.29f, 0.41f, 1);
@@ -304,6 +314,8 @@ extern "C" void menu_vk_release(void) {
 // XC3_MENU_TEST_SET=<frame>:<key>=<value>[,<key>=<value>...][;<frame>:...]: cfg_set of each key (XC3_ prefix
 // optional) at that presented frame; changes live settings with no input, menu open or not. xc3.ini is written only by
 // the pseudo-key SAVE=1 (cfg_save, as a row change does; a failed write shows the menu's save note).
+// XC3_MENU_TEST_ROW=<key>: with XC3_MENU_TEST, that row (its cfg key, XC3_ prefix optional) has the cursor in the
+// shot of its tab, so its description is the one captured; the other tabs start on their first row.
 enum { TAB_DISPLAY, TAB_GRAPHICS, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_ADVANCED, TAB_COUNT };
 enum { TEST_PAGE_FRAMES = 30, TEST_SETS = 16 };
 struct TestSet { uint64_t frame; char key[64], value[64]; };
@@ -406,7 +418,8 @@ static int size_add(int (*sz)[2], int n, int w, int h) {
     return n + 1;
 }
 
-static void row_sizes(const char *key, UiTextId label, UiTextId desc, const int (*sizes)[2], int count, bool fit) {
+static void row_sizes(const char *key, UiTextId label, UiTextId desc, const int (*sizes)[2], int count, bool fit,
+                      const char *note = nullptr) {
     int sz[MAX_SIZES][2], n = 0, mw = 0, mh = 0, cw = 0, ch = 0;
     int have = gfx_window_monitor_size(&mw, &mh);
     for (int i = 0; i < count; i++) {
@@ -429,7 +442,7 @@ static void row_sizes(const char *key, UiTextId label, UiTextId desc, const int 
         pv[i] = vals[i];
         pn[i] = shown[i];
     }
-    opt_choice_list(key, label, pv, pn, n, desc);
+    opt_choice_list(key, label, pv, pn, n, desc, -1, note);
 }
 
 static void row_window_size(void) {
@@ -439,27 +452,70 @@ static void row_window_size(void) {
 
 // The game resolution (resolution.c).
 static void row_output_res(void) {
+    char note[96];
+    bool pending = res_output_pending();
+    const char *status = nullptr;
+    if (pending || res_render_scale() > 100) {
+        unsigned out[2], scene[2];
+        res_sizes(out, scene);
+        snprintf(note, sizeof note, menu_text(pending ? UI_MENU_RENDER_RESTART_SIZE : UI_MENU_SUPERSAMPLED_SIZE),
+                 out[0], out[1]);
+        status = note;
+    } else opt_status_next(UI_MENU_ACTIVE);
     row_sizes("XC3_OUTPUT_RES", UI_MENU_OUTPUT_RES, UI_MENU_OUTPUT_RES_DESC, kOutputSizes,
-              sizeof kOutputSizes / sizeof *kOutputSizes, false);
+              sizeof kOutputSizes / sizeof *kOutputSizes, false, status);
 }
 
 // The render scale, with the shares DLSS names shown by their mode (vk_sl.cpp vk_sl_evaluate picks the mode by share).
-static void row_render_scale(void) {
-    static const char *const vals[] = {"game", "33", "50", "58", "67", "75", "100"};
+static void row_render_scale(bool dlss, bool cmaa2) {
+    static const char *const vals[] = {"game", "33", "50", "58", "67", "75", "100", "125", "150", "175", "200"};
     static const UiTextId modes[] = {UI_TEXT_COUNT, UI_MENU_MODE_ULTRA_PERF, UI_MENU_MODE_PERF, UI_MENU_MODE_BALANCED,
-                                     UI_MENU_MODE_QUALITY, UI_TEXT_COUNT, UI_TEXT_COUNT};
+                                    UI_MENU_MODE_QUALITY, UI_TEXT_COUNT, UI_MENU_MODE_NATIVE};
     enum { N = sizeof vals / sizeof *vals };
-    char shown[N][64];
-    const char *names[N];
+    char shown[N + 1][80], cap[8];
+    const char *names[N + 1], *values[N + 1];
     names[0] = menu_text(UI_MENU_RENDER_SCALE_GAME);
-    for (int i = 1; i < N; i++) {
-        if (modes[i] != UI_TEXT_COUNT)
-            snprintf(shown[i], sizeof shown[i], menu_text(UI_MENU_RENDER_SCALE_MODE), menu_text(modes[i]), atoi(vals[i]));
-        else
-            snprintf(shown[i], sizeof shown[i], "%s %%", vals[i]);
-        names[i] = shown[i];
+    values[0] = vals[0];
+    int n = 1, limit = res_render_scale_limit();
+    for (; n < N; n++) {
+        int pct = atoi(vals[n]);
+        if (pct > limit) break;
+        if (pct > 100)
+            snprintf(shown[n], sizeof shown[n], menu_text(UI_MENU_RENDER_SCALE_MODE), menu_text(UI_MENU_SUPERSAMPLING), pct);
+        else if (dlss && n < (int)(sizeof modes / sizeof *modes) && modes[n] != UI_TEXT_COUNT)
+            snprintf(shown[n], sizeof shown[n], menu_text(UI_MENU_RENDER_SCALE_MODE), menu_text(modes[n]), pct);
+        else snprintf(shown[n], sizeof shown[n], "%d %%", pct);
+        values[n] = vals[n];
+        names[n] = shown[n];
     }
-    opt_choice_list("XC3_RENDER_SCALE", UI_MENU_RENDER_SCALE, vals, names, N, UI_MENU_RENDER_SCALE_DESC);
+    if (limit > 100 && limit != atoi(values[n - 1])) {
+        snprintf(cap, sizeof cap, "%d", limit);
+        snprintf(shown[n], sizeof shown[n], menu_text(UI_MENU_RENDER_SCALE_MODE), menu_text(UI_MENU_SUPERSAMPLING), limit);
+        values[n] = cap;
+        names[n] = shown[n];
+        n++;
+    }
+
+    unsigned scene[2];
+    res_render_dimensions(scene);
+    char note[128];
+    const char *status = nullptr;
+    if (res_render_scale_pending()) {
+        if (scene[0]) {
+            snprintf(note, sizeof note, menu_text(UI_MENU_RENDER_RESTART_SIZE), scene[0], scene[1]);
+            status = note;
+        } else status = menu_text(UI_MENU_AFTER_RESTART);
+    } else if (scene[0]) {
+        if (cmaa2 && !strcmp(cfg_value("XC3_RENDER_SCALE"), "game"))
+            snprintf(note, sizeof note, menu_text(UI_MENU_RENDER_CMAA2_SIZE), scene[0], scene[1]);
+        else snprintf(note, sizeof note, menu_text(UI_MENU_OV_FMT_SIZE), scene[0], scene[1]);
+        status = note;
+    }
+    const char *raw = cfg_get("XC3_UPSCALER");
+    if (cfg_from_env("XC3_UPSCALER") && raw && !strcmp(raw, "dlaa")) opt_disable_next(UI_MENU_NATIVE_BY_ENV);
+    int cur = -1;
+    if (atoi(cfg_value("XC3_RENDER_SCALE")) > limit) cur = n - 1;
+    opt_choice_list("XC3_RENDER_SCALE", UI_MENU_RENDER_SCALE, values, names, n, UI_MENU_RENDER_SCALE_DESC, cur, status);
 }
 
 // HDR output (vk_hdr.c); its levels only while it is on.
@@ -481,13 +537,17 @@ static void row_hdr(void) {
 static void row_dlss_preset(void) {
     static const char *const vals[] = {"default", "k", "j", "l", "m"};
     const char *names[] = {menu_text(UI_MENU_DLSS_PRESET_DEFAULT), "K", "J", "L", "M"};
-    opt_choice_list("XC3_DLSS_PRESET", UI_MENU_DLSS_PRESET, vals, names, 5, UI_MENU_DLSS_PRESET_DESC);
+    static const UiTextId sel[] = {UI_MENU_SEL_DLSS_0, UI_MENU_SEL_DLSS_1, UI_MENU_SEL_DLSS_2, UI_MENU_SEL_DLSS_3,
+                                   UI_MENU_SEL_DLSS_4};
+    opt_choice_list("XC3_DLSS_PRESET", UI_MENU_DLSS_PRESET, vals, names, 5, UI_MENU_DLSS_PRESET_DESC, -1, nullptr, sel);
 }
 
 static void row_aniso(void) {
     static const char *const vals[] = {"game", "2", "4", "8", "16"};
     const char *names[] = {menu_text(UI_MENU_ANISO_GAME), "2x", "4x", "8x", "16x"};
-    opt_choice_list("XC3_ANISO", UI_MENU_ANISO, vals, names, 5, UI_MENU_ANISO_DESC);
+    static const UiTextId sel[] = {UI_MENU_SEL_ANISO_0, UI_MENU_SEL_ANISO_1, UI_MENU_SEL_ANISO_2, UI_MENU_SEL_ANISO_3,
+                                   UI_MENU_SEL_ANISO_4};
+    opt_choice_list("XC3_ANISO", UI_MENU_ANISO, vals, names, 5, UI_MENU_ANISO_DESC, -1, nullptr, sel);
 }
 
 static void row_gpu(void) {
@@ -551,7 +611,16 @@ static void row_fps_limit() {
     }
     const char *set = cfg_get("XC3_FPS_LIMIT"), *old = cfg_get("XC3_FPS60");
     int cur = (!set || !*set) && old && !strcmp(old, "0") ? 0 : -1;
-    opt_choice_list("XC3_FPS_LIMIT", UI_MENU_FPS_LIMIT, vals, names, N, UI_MENU_FPS_LIMIT_DESC, cur);
+    double wanted = cur == 0 ? 30 : !strcmp(cfg_value("XC3_FPS_LIMIT"), "display") ? hz
+                            : cfg_int("XC3_FPS_LIMIT");
+    double active = frame_step_limit_hz();
+    char note[64];
+    const char *status = nullptr;
+    if (active > 0 && fabs(active - wanted) > 0.05) {
+        snprintf(note, sizeof note, menu_text(UI_MENU_FPS_LIMIT_IN_USE), active);
+        status = note;
+    }
+    opt_choice_list("XC3_FPS_LIMIT", UI_MENU_FPS_LIMIT, vals, names, N, UI_MENU_FPS_LIMIT_DESC, cur, status);
 }
 
 // The menu's name of a XC3_VK_PRESENT mode (gfx_window_present_mode); NULL for another.
@@ -574,85 +643,186 @@ static const char *present_note(void) {
     return note;
 }
 
-// "after restart" under the Upscaler value while the choice cannot run as chosen until the game starts again: DLSS and
-// DLAA need Streamline, which starts with the game (vk_device.c), and DLAA's whole-size scene is set at start
-// (resolution.c res_scene_whole); switched to while the game runs, DLAA would smooth the game's half-size scene.
-static const char *upscaler_note(void) {
-    const char *u = cfg_value("XC3_UPSCALER");
-    int dlaa = !strcmp(u, "dlaa"), cmaa2 = !strcmp(u, "cmaa2"), sl = dlaa || !strcmp(u, "dlss");
-    if ((sl && !vk_sl_ready()) || (dlaa && !res_scene_whole()) || (!dlaa && !cmaa2 && res_scene_whole()))
-        return menu_text(UI_MENU_AFTER_RESTART);
-    return nullptr;
+// ---- the tabs
+static UiTextId window_filter_status(const MenuTarget &t, bool fsr) {
+    if (t.image_w == t.fitted_w && t.image_h == t.fitted_h) return UI_MENU_WINDOW_FILTER_1TO1;
+    if (fsr && t.scaler == MENU_SCALE_BILINEAR) return UI_MENU_WINDOW_FILTER_USING_BILINEAR;
+    return UI_MENU_ACTIVE;
 }
 
-// ---- the tabs
-static void tab_display(float scale) {
+static void row_window_filter(const MenuTarget &t) {
+    const char *u = cfg_value("XC3_UPSCALER");
+    if (strcmp(u, "tmaa") && strcmp(u, "cmaa2")) return;
+    static const UiTextId filters[] = {UI_MENU_WINDOW_FILTER_FSR, UI_MENU_WINDOW_FILTER_BILINEAR};
+    static const UiTextId filter_sel[] = {UI_MENU_SEL_WINDOW_FILTER_FSR, UI_MENU_SEL_WINDOW_FILTER_BILINEAR};
+    bool fsr = !strcmp(cfg_value("XC3_WINDOW_FILTER"), "fsr");
+    opt_status_next(window_filter_status(t, fsr));
+    opt_choice("XC3_WINDOW_FILTER", UI_MENU_WINDOW_FILTER, filters, 2, UI_MENU_WINDOW_FILTER_DESC, nullptr, filter_sel);
+    if (!strcmp(cfg_value("XC3_WINDOW_FILTER"), "fsr")) {
+        opt_status_next(window_filter_status(t, true));
+        opt_slider("XC3_WINDOW_SHARPNESS", UI_MENU_WINDOW_SHARPNESS, 0, 100, UI_MENU_WINDOW_SHARPNESS_DESC, 5, "%.0f %%");
+    }
+}
+
+static double g_fg_rendered_fps, g_fg_displayed_fps;   // last gameplay sample; generation pauses in the settings menu
+
+static void row_frame_gen() {
+    const char *u = cfg_value("XC3_UPSCALER");
+    bool dlss = !strcmp(u, "dlss");
+    bool temporal = dlss || !strcmp(u, "fsr3");
+    const char *fg = cfg_value("XC3_FRAME_GEN");
+    bool dlss_fg = !strcmp(fg, "dlss");
+    static const UiTextId fg_choices[] = {UI_MENU_FRAME_GEN_OFF, UI_MENU_FRAME_GEN_DLSS, UI_MENU_FRAME_GEN_FSR};
+    static const UiTextId fg_sel[] = {UI_MENU_SEL_FRAME_GEN_0, UI_MENU_SEL_FRAME_GEN_1, UI_MENU_SEL_FRAME_GEN_2};
+
+    if (!temporal && strcmp(fg, "off")) {
+        // Keep Off accessible when a previously configured generator has no temporal input.
+        const char *values[] = {"off", fg};
+        const char *names[] = {menu_text(UI_MENU_FRAME_GEN_OFF),
+                               menu_text(dlss_fg ? UI_MENU_FRAME_GEN_DLSS : UI_MENU_FRAME_GEN_FSR)};
+        opt_status_next(UI_MENU_FRAME_GEN_NEEDS_TEMPORAL);
+        opt_choice_list("XC3_FRAME_GEN", UI_MENU_FRAME_GEN, values, names, 2, UI_MENU_FRAME_GEN_DESC);
+    } else {
+        if (!temporal) opt_disable_next(UI_MENU_FRAME_GEN_NEEDS_TEMPORAL);
+        opt_choice("XC3_FRAME_GEN", UI_MENU_FRAME_GEN, fg_choices, 3, UI_MENU_FRAME_GEN_DESC, nullptr, fg_sel);
+    }
+
+    dlss_fg = !strcmp(cfg_value("XC3_FRAME_GEN"), "dlss");
+    int limit = vk_sl_fg_max_multiplier();
+    if (temporal && dlss_fg && limit >= 2) {
+        static const char *const values[] = {"2", "3", "4", "5", "6"};
+        static const char *const names[] = {"2x", "3x", "4x", "5x", "6x"};
+        int n = limit < 6 ? limit - 1 : 5;
+        int cur = cfg_int("XC3_FRAME_GEN_MULTI") > n + 1 ? n - 1 : -1;
+        if (n == 1) opt_disable_next(UI_MENU_FRAME_GEN_FIXED_2X);
+        opt_choice_list("XC3_FRAME_GEN_MULTI", UI_MENU_FRAME_GEN_MULTI, values, names, n,
+                        UI_MENU_FRAME_GEN_MULTI_DESC, cur);
+    }
+    if (temporal && (dlss || dlss_fg) && (vk_sl_reflex_ready() || vk_sl_fg_ready())) {
+        static const UiTextId reflex[] = {UI_MENU_OFF, UI_MENU_ON, UI_MENU_REFLEX_BOOST};
+        if (vk_sl_fg_ready() && !cfg_int("XC3_REFLEX")) opt_status_next(UI_MENU_REFLEX_REQUIRED);
+        opt_choice("XC3_REFLEX", UI_MENU_REFLEX, reflex, 3, UI_MENU_REFLEX_DESC);
+    }
+    if (temporal && strcmp(cfg_value("XC3_FRAME_GEN"), "off") && g_fg_rendered_fps > 0) {
+        char rates[128];
+        snprintf(rates, sizeof rates, menu_text(UI_MENU_FRAME_GEN_LAST_RATES), g_fg_rendered_fps, g_fg_displayed_fps);
+        opt_text(rates);
+    }
+}
+
+static void tab_display(float scale, bool expand_sections, const MenuTarget &t) {
     opt_begin("##display", scale);
-    opt_toggle("XC3_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
-    row_window_size();
-    row_output_res();
-    opt_toggle("XC3_VRR", UI_MENU_VRR, UI_MENU_VRR_DESC);
-    static const UiTextId present[] = {UI_MENU_PRESENT_MAILBOX, UI_MENU_PRESENT_VSYNC, UI_MENU_PRESENT_IMMEDIATE};
-    opt_choice("XC3_VK_PRESENT", UI_MENU_PRESENT, present, 3, UI_MENU_PRESENT_DESC, present_note());
-    row_gpu();
-    static const UiTextId fit[] = {UI_MENU_PICTURE_FIT_KEEP, UI_MENU_PICTURE_FIT_STRETCH};
-    opt_choice("XC3_PICTURE_FIT", UI_MENU_PICTURE_FIT, fit, 2, UI_MENU_PICTURE_FIT_DESC);
+    static const UiTextId screen_modes[] = {UI_MENU_WINDOWED, UI_MENU_FULLSCREEN};
+    char screen[64];
+    double hz = gfx_window_refresh_hz();
+    if (hz > 0) snprintf(screen, sizeof screen, menu_text(UI_MENU_SCREEN_SIZE_HZ), t.width, t.height, hz);
+    else snprintf(screen, sizeof screen, menu_text(UI_MENU_OV_FMT_SIZE), t.width, t.height);
+    opt_choice("XC3_FULLSCREEN", UI_MENU_SCREEN_MODE, screen_modes, 2, UI_MENU_FULLSCREEN_DESC,
+               cfg_bool("XC3_FULLSCREEN") ? screen : nullptr);
+    if (!cfg_bool("XC3_FULLSCREEN")) row_window_size();
+
+    if (opt_begin_section(UI_MENU_GROUP_OUTPUT, expand_sections)) {
+        row_output_res();
+        row_window_filter(t);
+        static const UiTextId fit[] = {UI_MENU_PICTURE_FIT_KEEP, UI_MENU_PICTURE_FIT_STRETCH};
+        opt_choice("XC3_PICTURE_FIT", UI_MENU_PICTURE_FIT, fit, 2, UI_MENU_PICTURE_FIT_DESC);
+        opt_toggle("XC3_UI_FIT", UI_MENU_UI_FIT, UI_MENU_UI_FIT_DESC);
+        opt_end_section();
+    }
+
+    if (opt_begin_section(UI_MENU_GROUP_FRAME_PACING, expand_sections)) {
+        row_fps_limit();
+        opt_toggle("XC3_VRR", UI_MENU_VRR, UI_MENU_VRR_DESC);
+        static const UiTextId present[] = {UI_MENU_PRESENT_MAILBOX, UI_MENU_PRESENT_VSYNC, UI_MENU_PRESENT_IMMEDIATE};
+        static const UiTextId present_sel[] = {UI_MENU_SEL_PRESENT_0, UI_MENU_SEL_PRESENT_1, UI_MENU_SEL_PRESENT_2};
+        opt_choice("XC3_VK_PRESENT", UI_MENU_PRESENT, present, 3, UI_MENU_PRESENT_DESC, present_note(), present_sel);
+        opt_toggle("XC3_FRAME_QUEUE", UI_MENU_FRAME_QUEUE, UI_MENU_FRAME_QUEUE_DESC);
+        static const UiTextId cut[] = {UI_MENU_CUTSCENE_30, UI_MENU_CUTSCENE_MIXED, UI_MENU_CUTSCENE_LIMIT};
+        static const UiTextId cut_sel[] = {UI_MENU_SEL_CUTSCENE_0, UI_MENU_SEL_CUTSCENE_1, UI_MENU_SEL_CUTSCENE_2};
+        opt_choice("XC3_CUTSCENE_30", UI_MENU_CUTSCENE_FPS, cut, 3, UI_MENU_CUTSCENE_FPS_DESC, nullptr, cut_sel);
+        row_frame_gen();
+        opt_end_section();
+    }
+
     static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
-    opt_choice("XC3_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC);
+    static const UiTextId perf_sel[] = {UI_MENU_SEL_PERF_0, UI_MENU_SEL_PERF_1, UI_MENU_SEL_PERF_2};
+    opt_choice("XC3_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, perf, 3, UI_MENU_PERF_OVERLAY_DESC, nullptr, perf_sel);
     row_hdr();
     opt_end();
 }
 
-static void tab_graphics(float scale) {
+static void tab_graphics(float scale, bool expand_sections) {
     opt_begin("##graphics", scale);
-    row_render_scale();
+    static const UiTextId up[] = {UI_MENU_UPSCALER_TMAA, UI_MENU_UPSCALER_CMAA2, UI_MENU_UPSCALER_FSR3,
+                                  UI_MENU_UPSCALER_DLSS};
+    static const UiTextId up_sel[] = {UI_MENU_SEL_UPSCALER_TMAA, UI_MENU_SEL_UPSCALER_CMAA2, UI_MENU_SEL_UPSCALER_FSR3,
+                                      UI_MENU_SEL_UPSCALER_DLSS};
+    const char *u = cfg_value("XC3_UPSCALER");
+    if (!strcmp(u, "dlss") && !vk_sl_ready()) opt_status_next(UI_MENU_DLSS_FALLBACK);
+    if (opt_choice("XC3_UPSCALER", UI_MENU_UPSCALER, up, 4, UI_MENU_UPSCALER_DESC, nullptr, up_sel))
+        u = cfg_value("XC3_UPSCALER");
+
+    bool dlss = !strcmp(u, "dlss"), cmaa2 = !strcmp(u, "cmaa2");
+    bool fsr3 = !strcmp(u, "fsr3") || (dlss && !vk_sl_ready());
+    row_render_scale(dlss, cmaa2);
+    if (res_scene_on() || cmaa2 || (!res_render_scale_pending() && strcmp(cfg_value("XC3_RENDER_SCALE"), "game")))
+        opt_disable_next(cmaa2 ? UI_MENU_DYNAMIC_RES_CMAA2 : UI_MENU_NEEDS_GAME_SCALE);
     static const UiTextId dyn[] = {UI_MENU_OFF, UI_MENU_ON};
     opt_choice("XC3_DYNAMIC_RES", UI_MENU_DYNAMIC_RES, dyn, 2, UI_MENU_DYNAMIC_RES_DESC);
-    static const UiTextId up[] = {UI_MENU_UPSCALER_FSR, UI_MENU_UPSCALER_BILINEAR, UI_MENU_UPSCALER_FSR3,
-                                  UI_MENU_UPSCALER_DLSS, UI_MENU_UPSCALER_DLAA, UI_MENU_UPSCALER_CMAA2};
-    opt_choice("XC3_UPSCALER", UI_MENU_UPSCALER, up, 6, UI_MENU_UPSCALER_DESC, upscaler_note());
-    static const UiTextId fg[] = {UI_MENU_FRAME_GEN_OFF, UI_MENU_FRAME_GEN_DLSS, UI_MENU_FRAME_GEN_FSR};
-    opt_choice("XC3_FRAME_GEN", UI_MENU_FRAME_GEN, fg, 3, UI_MENU_FRAME_GEN_DESC);
-    if (!strcmp(cfg_value("XC3_FRAME_GEN"), "dlss")) {   // vk_sl.cpp vk_sl_fg_present
-        static const char *const mv[] = {"2", "3", "4", "5", "6"};
-        static const char *const mn[] = {"2x", "3x", "4x", "5x", "6x"};
-        opt_choice_list("XC3_FRAME_GEN_MULTI", UI_MENU_FRAME_GEN_MULTI, mv, mn, 5, UI_MENU_FRAME_GEN_MULTI_DESC);
+    if (dlss || fsr3) opt_toggle("XC3_CUTSCENE_TUP", UI_MENU_CUTSCENE_TUP, UI_MENU_CUTSCENE_TUP_DESC);
+    if (fsr3)
+        opt_slider("XC3_SCENE_SHARPNESS", UI_MENU_SCENE_SHARPNESS, 0, 100, UI_MENU_SCENE_SHARPNESS_DESC, 5, "%.0f %%");
+    if (dlss) {
+        if (!vk_sl_ready()) opt_disable_next(UI_MENU_DLSS_FALLBACK);
+        row_dlss_preset();
     }
-    opt_slider("XC3_SHARPNESS", UI_MENU_SHARPNESS, 0, 100, UI_MENU_SHARPNESS_DESC, 5, "%.0f %%");
-    row_dlss_preset();
-    static const UiTextId reflex[] = {UI_MENU_OFF, UI_MENU_ON, UI_MENU_REFLEX_BOOST};
-    opt_choice("XC3_REFLEX", UI_MENU_REFLEX, reflex, 3, UI_MENU_REFLEX_DESC);
-    row_aniso();
+    if (opt_begin_section(UI_MENU_GROUP_FILTERING, expand_sections)) {
+        row_aniso();
+        opt_slider("XC3_MIP_BIAS", UI_MENU_MIP_BIAS, -2.0f, 0.0f, UI_MENU_MIP_BIAS_DESC, 0.25f, "%.2f");
+        opt_end_section();
+    }
 
-    opt_group(UI_MENU_GROUP_EFFECTS);
-    static const UiTextId ao[] = {UI_MENU_AO_ORIGINAL, UI_MENU_AO_LIGHT, UI_MENU_AO_MEDIUM, UI_MENU_AO_STRONG};
-    opt_choice("XC3_AO", UI_MENU_AO, ao, 4, UI_MENU_AO_DESC);
-    opt_toggle("XC3_DITHER", UI_MENU_DITHER, UI_MENU_DITHER_DESC);
-    opt_toggle("XC3_BETTER_SHADOWS", UI_MENU_BETTER_SHADOWS, UI_MENU_BETTER_SHADOWS_DESC);
-    opt_toggle("XC3_NO_CA", UI_MENU_CA, UI_MENU_CA_DESC, true);
-    opt_toggle("XC3_NO_MOTION_BLUR", UI_MENU_MOTION_BLUR, UI_MENU_MOTION_BLUR_DESC, true);
-    opt_toggle("XC3_NO_DOF", UI_MENU_DOF, UI_MENU_DOF_DESC, true);
-    if (!cfg_bool("XC3_NO_DOF")) opt_toggle("XC3_IMPROVED_DOF", UI_MENU_IMPROVED_DOF, UI_MENU_IMPROVED_DOF_DESC);
+    if (opt_begin_section(UI_MENU_GROUP_EFFECTS, expand_sections)) {
+        static const UiTextId methods[] = {UI_MENU_AO_TSSAO, UI_MENU_AO_XEGTAO};
+        opt_choice("XC3_AO", UI_MENU_AO, methods, 2, UI_MENU_AO_DESC);
+        if (!strcmp(cfg_value("XC3_AO"), "xegtao")) {
+            static const UiTextId quality[] = {UI_MENU_AO_LOW, UI_MENU_AO_MEDIUM, UI_MENU_AO_HIGH, UI_MENU_AO_ULTRA};
+            opt_choice("XC3_AO_XEGTAO_QUALITY", UI_MENU_AO_QUALITY, quality, 4, UI_MENU_AO_XEGTAO_QUALITY_DESC);
+            opt_slider("XC3_AO_XEGTAO_STRENGTH", UI_MENU_AO_STRENGTH, 0, 200, UI_MENU_AO_STRENGTH_DESC, 5, "%.0f %%");
+        } else {
+            static const UiTextId quality[] = {UI_MENU_AO_ORIGINAL, UI_MENU_AO_FULL};
+            opt_choice("XC3_AO_TSSAO_QUALITY", UI_MENU_AO_QUALITY, quality, 2, UI_MENU_AO_TSSAO_QUALITY_DESC);
+            opt_slider("XC3_AO_TSSAO_STRENGTH", UI_MENU_AO_STRENGTH, 0, 200, UI_MENU_AO_STRENGTH_DESC, 5, "%.0f %%");
+        }
+        opt_toggle("XC3_DITHER", UI_MENU_DITHER, UI_MENU_DITHER_DESC);
+        static const UiTextId sres[] = {UI_MENU_SHADOW_RES_1X, UI_MENU_SHADOW_RES_2X, UI_MENU_SHADOW_RES_4X};
+        opt_choice("XC3_SHADOW_RES", UI_MENU_SHADOW_RES, sres, 3, UI_MENU_SHADOW_RES_DESC);
+        opt_slider("XC3_SHADOW_DISTANCE", UI_MENU_SHADOW_DISTANCE, 1.0f, 4.0f, UI_MENU_SHADOW_DISTANCE_DESC, 0.25f, "%.2fx");
+        opt_toggle("XC3_NO_CA", UI_MENU_CA, UI_MENU_CA_DESC, true);
+        opt_toggle("XC3_NO_MOTION_BLUR", UI_MENU_MOTION_BLUR, UI_MENU_MOTION_BLUR_DESC, true);
+        opt_toggle("XC3_NO_DOF", UI_MENU_DOF, UI_MENU_DOF_DESC, true);
+        opt_end_section();
+    }
 
-    opt_group(UI_MENU_GROUP_WORLD);
-    opt_toggle("XC3_MAX_LOD", UI_MENU_MAX_LOD, UI_MENU_MAX_LOD_DESC);
-    opt_slider("XC3_DRAW_DISTANCE", UI_MENU_DRAW_DISTANCE, 0.5f, 4.0f, UI_MENU_DRAW_DISTANCE_DESC, 0.25f, "%.2fx");
-    opt_slider("XC3_GRASS_DISTANCE", UI_MENU_GRASS_DISTANCE, 0.5f, 2.5f, UI_MENU_GRASS_DISTANCE_DESC, 0.25f, "%.2fx");
+    if (opt_begin_section(UI_MENU_GROUP_WORLD, expand_sections)) {
+        opt_toggle("XC3_MAX_LOD", UI_MENU_MAX_LOD, UI_MENU_MAX_LOD_DESC);
+        opt_slider("XC3_DRAW_DISTANCE", UI_MENU_DRAW_DISTANCE, 0.5f, 10.0f, UI_MENU_DRAW_DISTANCE_DESC, 0.25f, "%.2fx");
+        opt_slider("XC3_ENEMY_DISTANCE", UI_MENU_ENEMY_DISTANCE, 0.5f, 3.0f, UI_MENU_ENEMY_DISTANCE_DESC, 0.25f, "%.2fx");
+        opt_slider("XC3_GRASS_DISTANCE", UI_MENU_GRASS_DISTANCE, 0.5f, 10.0f, UI_MENU_GRASS_DISTANCE_DESC, 0.25f, "%.2fx");
+        opt_end_section();
+    }
     opt_end();
 }
 
 static void tab_game(float scale) {
     opt_begin("##game", scale);
-    row_fps_limit();
-    opt_toggle("XC3_FRAME_QUEUE", UI_MENU_FRAME_QUEUE, UI_MENU_FRAME_QUEUE_DESC);
-    static const UiTextId cut[] = {UI_MENU_CUTSCENE_30, UI_MENU_CUTSCENE_MIXED, UI_MENU_CUTSCENE_LIMIT};
-    opt_choice("XC3_CUTSCENE_30", UI_MENU_CUTSCENE_FPS, cut, 3, UI_MENU_CUTSCENE_FPS_DESC);
     row_game_lang();
     static const UiTextId mlangs[] = {UI_MENU_MENU_LANG_AUTO, UI_MENU_LANGNAME_EN, UI_MENU_LANGNAME_RU,
                                       UI_MENU_LANGNAME_PT_BR};
     opt_choice("XC3_MENU_LANG", UI_MENU_MENU_LANG, mlangs, 4, UI_MENU_MENU_LANG_DESC);
     static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
-    opt_choice("XC3_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
+    static const UiTextId mode_sel[] = {UI_MENU_SEL_MODE_0, UI_MENU_SEL_MODE_1};
+    opt_choice("XC3_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC, nullptr, mode_sel);
     opt_toggle("XC3_MOD_ARCHIVE", UI_MENU_MOD_ARCHIVE, UI_MENU_MOD_ARCHIVE_DESC);
     opt_end();
 }
@@ -676,7 +846,8 @@ static const char *pad_layout_note(void) {
 static void tab_controls(float scale) {
     opt_begin("##controls", scale);
     static const UiTextId layout[] = {UI_MENU_PAD_LAYOUT_AUTO, UI_MENU_PAD_LAYOUT_NINTENDO, UI_MENU_PAD_LAYOUT_XBOX};
-    opt_choice("XC3_PAD_LAYOUT", UI_MENU_PAD_LAYOUT, layout, 3, UI_MENU_PAD_LAYOUT_DESC, pad_layout_note());
+    static const UiTextId layout_sel[] = {UI_MENU_SEL_PAD_0, UI_MENU_SEL_PAD_1, UI_MENU_SEL_PAD_2};
+    opt_choice("XC3_PAD_LAYOUT", UI_MENU_PAD_LAYOUT, layout, 3, UI_MENU_PAD_LAYOUT_DESC, pad_layout_note(), layout_sel);
     static const UiTextId prompts[] = {UI_MENU_PROMPTS_AUTO, UI_MENU_PROMPTS_SWITCH, UI_MENU_PROMPTS_XBOX,
                                        UI_MENU_PROMPTS_PLAYSTATION};
     opt_choice("XC3_PROMPTS", UI_MENU_PROMPTS, prompts, 4, UI_MENU_PROMPTS_DESC);
@@ -743,76 +914,92 @@ static const char *action_value(const ActionNote &a, UiTextId done_text) {
 
 static void action_done(ActionNote &a, bool ok) { a = {plat_now_ns() + 3000000000ull, ok ? 1 : -1}; }
 
-static void tab_advanced(float scale) {
+static void tab_advanced(float scale, bool expand_sections) {
     static ActionNote copy_note, log_note;
     opt_begin("##advanced", scale);
     opt_text(UI_MENU_ADV_WARNING, true);
 
-    opt_group(UI_MENU_GROUP_SCHED);
-    static const UiTextId preempt[] = {UI_MENU_PREEMPT_OFF, UI_MENU_PREEMPT_ON, UI_MENU_PREEMPT_INHERIT};   // 0|1|2
-    opt_choice("XC3_ASYNC_PREEMPT", UI_MENU_ASYNC_PREEMPT, preempt, 3, UI_MENU_ASYNC_PREEMPT_DESC);
-    opt_toggle("XC3_REPLAY_ASYNC", UI_MENU_REPLAY_ASYNC, UI_MENU_REPLAY_ASYNC_DESC);
-    opt_toggle("XC3_FREE_CORES", UI_MENU_FREE_CORES, UI_MENU_FREE_CORES_DESC);
-    opt_toggle("XC3_TIMER_1MS", UI_MENU_TIMER_1MS, UI_MENU_TIMER_1MS_DESC);
-
-    opt_group(UI_MENU_GROUP_SHADERS);
-    static const UiTextId wait[] = {UI_MENU_PIPE_WAIT_DEFAULT, UI_MENU_PIPE_WAIT_DRAW};
-    opt_choice("XC3_PIPE_WAIT", UI_MENU_PIPE_WAIT, wait, 2, UI_MENU_PIPE_WAIT_DESC);
-    static const UiTextId skip[] = {UI_MENU_PIPE_SKIP_STRICT, UI_MENU_PIPE_SKIP_ANY, UI_MENU_PIPE_SKIP_FULLSCREEN};
-    opt_choice("XC3_PIPE_SKIP", UI_MENU_PIPE_SKIP, skip, 3, UI_MENU_PIPE_SKIP_DESC);
-    opt_toggle("XC3_LIB_PREBUILD", UI_MENU_LIB_PREBUILD, UI_MENU_LIB_PREBUILD_DESC);
-    row_threads("XC3_LIB_PREBUILD_THREADS", UI_MENU_LIB_PREBUILD_THREADS, UI_MENU_LIB_PREBUILD_THREADS_DESC);
-    opt_toggle("XC3_PIPE_PREBUILD", UI_MENU_PIPE_PREBUILD, UI_MENU_PIPE_PREBUILD_DESC);
-    row_threads("XC3_PREWARM_XLATE", UI_MENU_PREWARM_XLATE, UI_MENU_PREWARM_XLATE_DESC);
-    opt_toggle("XC3_GPL", UI_MENU_GPL, UI_MENU_GPL_DESC);
-
-    opt_group(UI_MENU_GROUP_TEXMEM);
-    static const UiTextId astc[] = {UI_MENU_ASTC_AUTO, UI_MENU_ASTC_GPU, UI_MENU_ASTC_NATIVE, UI_MENU_ASTC_CPU};
-    opt_choice("XC3_ASTC", UI_MENU_ASTC, astc, 4, UI_MENU_ASTC_DESC);
-    static const UiTextId mem[] = {UI_MENU_MEMORY_AUTO, UI_MENU_MEMORY_IMPORT, UI_MENU_MEMORY_MIRROR,
-                                   UI_MENU_MEMORY_VERIFY};
-    opt_choice("XC3_MEMORY", UI_MENU_MEMORY, mem, 4, UI_MENU_MEMORY_DESC);
-    opt_toggle("XC3_TEX_ALIAS", UI_MENU_TEX_ALIAS, UI_MENU_TEX_ALIAS_DESC);
-
-    opt_group(UI_MENU_GROUP_FIXES);
-    opt_toggle("XC3_LOD_GUARD", UI_MENU_LOD_GUARD, UI_MENU_LOD_GUARD_DESC);
-    opt_toggle("XC3_FIX_C0", UI_MENU_FIX_C0, UI_MENU_FIX_C0_DESC);
-    opt_toggle("XC3_FIX_ZERO", UI_MENU_FIX_ZERO, UI_MENU_FIX_ZERO_DESC);
-    opt_toggle("XC3_BIND_SKIP", UI_MENU_BIND_SKIP, UI_MENU_BIND_SKIP_DESC);
-    opt_toggle("XC3_SHADER_MEMO", UI_MENU_SHADER_MEMO, UI_MENU_SHADER_MEMO_DESC);
-    opt_toggle("XC3_PIPE_MEMO", UI_MENU_PIPE_MEMO, UI_MENU_PIPE_MEMO_DESC);
-    opt_toggle("XC3_TEX_MEMO", UI_MENU_TEX_MEMO, UI_MENU_TEX_MEMO_DESC);
-    opt_toggle("XC3_DESC_TEMPLATE", UI_MENU_DESC_TEMPLATE, UI_MENU_DESC_TEMPLATE_DESC);
-    opt_toggle("XC3_PUSH_SKIP", UI_MENU_PUSH_SKIP, UI_MENU_PUSH_SKIP_DESC);
-    opt_slider("XC3_SPLIT_DRAWS", UI_MENU_SPLIT_DRAWS, 0, 1000, UI_MENU_SPLIT_DRAWS_DESC, 8, "%.0f");
-
-    opt_group(UI_MENU_GROUP_VULKAN);
-    if (!validation_layer_present() && !cfg_bool("XC3_VK_VALIDATION")) opt_disable_next(UI_MENU_VK_VALIDATION_MISSING);
-    opt_toggle("XC3_VK_VALIDATION", UI_MENU_VK_VALIDATION, UI_MENU_VK_VALIDATION_DESC);
-    static const UiTextId dyn[] = {UI_MENU_AUTO, UI_MENU_OFF, UI_MENU_ON};   // unset, 0, 1
-    opt_choice("XC3_VK_DYN_VERTEX", UI_MENU_VK_DYN_VERTEX, dyn, 3, UI_MENU_VK_DYN_VERTEX_DESC);
-    opt_choice("XC3_VK_DYN_A2C", UI_MENU_VK_DYN_A2C, dyn, 3, UI_MENU_VK_DYN_A2C_DESC);
-    opt_toggle("XC3_VK_SUBGROUP_PIN", UI_MENU_VK_SUBGROUP_PIN, UI_MENU_VK_SUBGROUP_PIN_DESC);
-
-    opt_group(UI_MENU_GROUP_DIAG);
-    row_set_or_not("XC3_TRACE", UI_MENU_TRACE, UI_MENU_TRACE_DESC, "perf");
-    opt_toggle("XC3_FLIGHT", UI_MENU_FLIGHT, UI_MENU_FLIGHT_DESC);
-    opt_slider("XC3_FLIGHT_SPIKE_MS", UI_MENU_FLIGHT_SPIKE_MS, 20, 1000, UI_MENU_FLIGHT_SPIKE_MS_DESC, 10, "%.0f");
-    static char rec_path[600];   // the recording goes beside the log
-    if (!rec_path[0]) {
-        char dir[512];
-        snprintf(rec_path, sizeof rec_path, "%s/input-record.txt", sysinfo_log_folder(dir, sizeof dir) ? dir : ".");
+    if (opt_begin_section(UI_MENU_GROUP_SCHED, expand_sections)) {
+        static const UiTextId preempt[] = {UI_MENU_PREEMPT_OFF, UI_MENU_PREEMPT_ON, UI_MENU_PREEMPT_INHERIT};   // 0|1|2
+        opt_choice("XC3_ASYNC_PREEMPT", UI_MENU_ASYNC_PREEMPT, preempt, 3, UI_MENU_ASYNC_PREEMPT_DESC);
+        opt_toggle("XC3_REPLAY_ASYNC", UI_MENU_REPLAY_ASYNC, UI_MENU_REPLAY_ASYNC_DESC);
+        opt_toggle("XC3_FREE_CORES", UI_MENU_FREE_CORES, UI_MENU_FREE_CORES_DESC);
+        opt_toggle("XC3_TIMER_1MS", UI_MENU_TIMER_1MS, UI_MENU_TIMER_1MS_DESC);
+        opt_end_section();
     }
-    row_set_or_not("XC3_INPUT_RECORD", UI_MENU_INPUT_RECORD, UI_MENU_INPUT_RECORD_DESC, rec_path);
-    if (opt_button("##open_log", UI_MENU_OPEN_LOG, UI_MENU_OPEN_LOG_DESC, action_value(log_note, UI_MENU_OPEN_LOG))) {
-        char dir[512];
-        bool ok = sysinfo_log_folder(dir, sizeof dir) && plat_open_folder(dir);
-        if (!ok) action_done(log_note, false);   // success shows as the opened folder
+
+    if (opt_begin_section(UI_MENU_GROUP_SHADERS, expand_sections)) {
+        static const UiTextId wait[] = {UI_MENU_PIPE_WAIT_DEFAULT, UI_MENU_PIPE_WAIT_DRAW};
+        opt_choice("XC3_PIPE_WAIT", UI_MENU_PIPE_WAIT, wait, 2, UI_MENU_PIPE_WAIT_DESC);
+        static const UiTextId skip[] = {UI_MENU_PIPE_SKIP_STRICT, UI_MENU_PIPE_SKIP_ANY, UI_MENU_PIPE_SKIP_FULLSCREEN};
+        opt_choice("XC3_PIPE_SKIP", UI_MENU_PIPE_SKIP, skip, 3, UI_MENU_PIPE_SKIP_DESC);
+        opt_toggle("XC3_LIB_PREBUILD", UI_MENU_LIB_PREBUILD, UI_MENU_LIB_PREBUILD_DESC);
+        row_threads("XC3_LIB_PREBUILD_THREADS", UI_MENU_LIB_PREBUILD_THREADS, UI_MENU_LIB_PREBUILD_THREADS_DESC);
+        opt_toggle("XC3_PIPE_PREBUILD", UI_MENU_PIPE_PREBUILD, UI_MENU_PIPE_PREBUILD_DESC);
+        row_threads("XC3_PREWARM_XLATE", UI_MENU_PREWARM_XLATE, UI_MENU_PREWARM_XLATE_DESC);
+        opt_toggle("XC3_GPL", UI_MENU_GPL, UI_MENU_GPL_DESC);
+        opt_end_section();
     }
-    if (opt_button("##copy_info", UI_MENU_COPY_INFO, UI_MENU_COPY_INFO_DESC,
-                   action_value(copy_note, UI_MENU_COPY_INFO_DONE))) {
-        static char text[16384];
-        action_done(copy_note, sysinfo_text(text, sizeof text) > 0 && plat_clipboard_set(text));
+
+    if (opt_begin_section(UI_MENU_GROUP_TEXMEM, expand_sections)) {
+        static const UiTextId astc[] = {UI_MENU_ASTC_AUTO, UI_MENU_ASTC_GPU, UI_MENU_ASTC_NATIVE, UI_MENU_ASTC_CPU};
+        static const UiTextId astc_sel[] = {UI_MENU_SEL_ASTC_0, UI_MENU_SEL_ASTC_1, UI_MENU_SEL_ASTC_2, UI_MENU_SEL_ASTC_3};
+        opt_choice("XC3_ASTC", UI_MENU_ASTC, astc, 4, UI_MENU_ASTC_DESC, nullptr, astc_sel);
+        static const UiTextId mem[] = {UI_MENU_MEMORY_AUTO, UI_MENU_MEMORY_IMPORT, UI_MENU_MEMORY_MIRROR,
+                                       UI_MENU_MEMORY_VERIFY};
+        static const UiTextId mem_sel[] = {UI_MENU_SEL_MEMORY_0, UI_MENU_SEL_MEMORY_1, UI_MENU_SEL_MEMORY_2,
+                                          UI_MENU_SEL_MEMORY_3};
+        opt_choice("XC3_MEMORY", UI_MENU_MEMORY, mem, 4, UI_MENU_MEMORY_DESC, nullptr, mem_sel);
+        opt_toggle("XC3_TEX_ALIAS", UI_MENU_TEX_ALIAS, UI_MENU_TEX_ALIAS_DESC);
+        opt_end_section();
+    }
+
+    if (opt_begin_section(UI_MENU_GROUP_FIXES, expand_sections)) {
+        opt_toggle("XC3_LOD_GUARD", UI_MENU_LOD_GUARD, UI_MENU_LOD_GUARD_DESC);
+        opt_toggle("XC3_FIX_C0", UI_MENU_FIX_C0, UI_MENU_FIX_C0_DESC);
+        opt_toggle("XC3_FIX_ZERO", UI_MENU_FIX_ZERO, UI_MENU_FIX_ZERO_DESC);
+        opt_toggle("XC3_BIND_SKIP", UI_MENU_BIND_SKIP, UI_MENU_BIND_SKIP_DESC);
+        opt_toggle("XC3_SHADER_MEMO", UI_MENU_SHADER_MEMO, UI_MENU_SHADER_MEMO_DESC);
+        opt_toggle("XC3_PIPE_MEMO", UI_MENU_PIPE_MEMO, UI_MENU_PIPE_MEMO_DESC);
+        opt_toggle("XC3_TEX_MEMO", UI_MENU_TEX_MEMO, UI_MENU_TEX_MEMO_DESC);
+        opt_toggle("XC3_DESC_TEMPLATE", UI_MENU_DESC_TEMPLATE, UI_MENU_DESC_TEMPLATE_DESC);
+        opt_toggle("XC3_PUSH_SKIP", UI_MENU_PUSH_SKIP, UI_MENU_PUSH_SKIP_DESC);
+        opt_slider("XC3_SPLIT_DRAWS", UI_MENU_SPLIT_DRAWS, 0, 1000, UI_MENU_SPLIT_DRAWS_DESC, 8, "%.0f");
+        opt_end_section();
+    }
+
+    if (opt_begin_section(UI_MENU_GROUP_VULKAN, expand_sections)) {
+        row_gpu();
+        if (!validation_layer_present() && !cfg_bool("XC3_VK_VALIDATION")) opt_disable_next(UI_MENU_VK_VALIDATION_MISSING);
+        opt_toggle("XC3_VK_VALIDATION", UI_MENU_VK_VALIDATION, UI_MENU_VK_VALIDATION_DESC);
+        static const UiTextId dyn[] = {UI_MENU_AUTO, UI_MENU_OFF, UI_MENU_ON};   // unset, 0, 1
+        opt_choice("XC3_VK_DYN_VERTEX", UI_MENU_VK_DYN_VERTEX, dyn, 3, UI_MENU_VK_DYN_VERTEX_DESC);
+        opt_choice("XC3_VK_DYN_A2C", UI_MENU_VK_DYN_A2C, dyn, 3, UI_MENU_VK_DYN_A2C_DESC);
+        opt_toggle("XC3_VK_SUBGROUP_PIN", UI_MENU_VK_SUBGROUP_PIN, UI_MENU_VK_SUBGROUP_PIN_DESC);
+        opt_end_section();
+    }
+
+    if (opt_begin_section(UI_MENU_GROUP_DIAG, expand_sections)) {
+        row_set_or_not("XC3_TRACE", UI_MENU_TRACE, UI_MENU_TRACE_DESC, "perf");
+        opt_toggle("XC3_FLIGHT", UI_MENU_FLIGHT, UI_MENU_FLIGHT_DESC);
+        opt_slider("XC3_FLIGHT_SPIKE_MS", UI_MENU_FLIGHT_SPIKE_MS, 20, 1000, UI_MENU_FLIGHT_SPIKE_MS_DESC, 10, "%.0f");
+        static char rec_path[600];   // the recording goes beside the log
+        if (!rec_path[0]) {
+            char dir[512];
+            snprintf(rec_path, sizeof rec_path, "%s/input-record.txt", sysinfo_log_folder(dir, sizeof dir) ? dir : ".");
+        }
+        row_set_or_not("XC3_INPUT_RECORD", UI_MENU_INPUT_RECORD, UI_MENU_INPUT_RECORD_DESC, rec_path);
+        if (opt_button("##open_log", UI_MENU_OPEN_LOG, UI_MENU_OPEN_LOG_DESC, action_value(log_note, UI_MENU_OPEN_LOG))) {
+            char dir[512];
+            bool ok = sysinfo_log_folder(dir, sizeof dir) && plat_open_folder(dir);
+            if (!ok) action_done(log_note, false);   // success shows as the opened folder
+        }
+        if (opt_button("##copy_info", UI_MENU_COPY_INFO, UI_MENU_COPY_INFO_DESC,
+                       action_value(copy_note, UI_MENU_COPY_INFO_DONE))) {
+            static char text[16384];
+            action_done(copy_note, sysinfo_text(text, sizeof text) > 0 && plat_clipboard_set(text));
+        }
+        opt_end_section();
     }
     bool ask = opt_button("##reset", UI_MENU_RESET, UI_MENU_RESET_DESC);
     opt_end();
@@ -855,23 +1042,30 @@ static int g_focus_page = -1;   // this tab's first row takes the cursor once it
 
 // ---- the window: title, tabs (L / R or Q / E switch), the page, and the bottom row with "Continue" and "Quit game".
 // B on the gamepad and Esc close it.
-static void layout_menu(uint32_t w, uint32_t h, float scale) {
-    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)w, (float)h), IM_COL32(0, 0, 0, 120));
-    float ww = fminf(w * 0.88f, 1400 * scale), wh = fminf(h * 0.86f, 820 * scale);
-    ImGui::SetNextWindowPos(ImVec2(w * 0.5f, h * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(ww, wh), ImGuiCond_Always);
+// The menu is a panel over the right third of the window, the full height: the game keeps running to its left,
+// neither dimmed nor blurred. A thin accent line on the panel's left edge sets it off from the picture.
+static void layout_menu(const MenuTarget &t, float scale, bool had_popup) {
+    uint32_t w = t.width, h = t.height;
+    float ww = fmaxf(w / 3.0f, 460 * scale);
+    if (ww > w) ww = (float)w;
+    ImGui::SetNextWindowPos(ImVec2(w - ww, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(ww, (float)h), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::Begin("##menu", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                                        ImGuiWindowFlags_NoSavedSettings);
+                                         ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PopStyleVar();
+    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2((float)w - ww, 0), ImVec2((float)w - ww + 2, (float)h),
+                                              IM_COL32(90, 220, 245, 110));
     ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "%s", menu_text(UI_MENU_TITLE));
     // the port version and the game update, right-aligned on the title line: what a bug report needs first
     char game[16], version[96];
     if (*rt_game_name) snprintf(game, sizeof game, "%s", rt_game_name);
     else snprintf(game, sizeof game, "%d.%d.%d", rt_game_version / 100, rt_game_version / 10 % 10, rt_game_version % 10);
     snprintf(version, sizeof version, menu_text(UI_MENU_VERSION), rt_port_version, game);
-    ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - ImGui::CalcTextSize(version).x);
+    (void)0;
     ImGui::TextDisabled("%s", version);
 
-    int step = g_modal || binds_modal()                                                                  ? 0
+    int step = had_popup || g_modal || binds_modal()                                                    ? 0
              : ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_E, false) ? 1
              : ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_Q, false) ? -1
                                                                                                          : 0;
@@ -880,13 +1074,25 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
 
     const ImGuiStyle &st = ImGui::GetStyle();
     float bottom = ImGui::GetFrameHeight() + st.ItemSpacing.y * 2;
-    if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_NoTabListScrollingButtons)) {
+    ImVec2 tab_padding(7 * scale, st.FramePadding.y);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, tab_padding);
+    bool tabs = ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_FittingPolicyScroll);
+    ImGui::PopStyleVar();
+    if (tabs) {
         for (int k = 0; k < TAB_COUNT; k++) {
             char label[128];
-            snprintf(label, sizeof label, "  %s  ###tab%d", menu_text(kTabNames[k]), k);   // the id stays per language
-            if (!ImGui::BeginTabItem(label, nullptr, g_tab_request == k ? ImGuiTabItemFlags_SetSelected : 0)) continue;
+            snprintf(label, sizeof label, "%s###tab%d", menu_text(kTabNames[k]), k);   // the id stays per language
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, tab_padding);
+            bool selected = ImGui::BeginTabItem(label, nullptr, g_tab_request == k ? ImGuiTabItemFlags_SetSelected : 0);
+            ImGui::PopStyleVar();
+            if (!selected) continue;
             g_tab = k;
-            if (g_focus_page == k) {
+            // a page shown for the first time starts on its first row; the test hook's captured page starts on the row
+            // XC3_MENU_TEST_ROW names instead, when it names one
+            const char *test_row = g_test.page == k ? cfg_get("XC3_MENU_TEST_ROW") : nullptr;
+            bool focus_test_row = test_row && *test_row;
+            if (focus_test_row) opt_focus_key(strncmp(test_row, "XC3_", 4) ? test_row : test_row + 4);
+            else if (g_focus_page == k || g_test.page == k) {
                 opt_focus_first();
                 g_focus_page = -1;
             }
@@ -896,12 +1102,12 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
             // buttons and the tabs (up from "Continue" went to the tabs, down from the tabs to "Continue")
             opt_reserve_bottom(bottom);
             switch (k) {
-            case TAB_DISPLAY: tab_display(scale); break;
-            case TAB_GRAPHICS: tab_graphics(scale); break;
+            case TAB_DISPLAY: tab_display(scale, focus_test_row, t); break;
+            case TAB_GRAPHICS: tab_graphics(scale, focus_test_row); break;
             case TAB_GAME: tab_game(scale); break;
             case TAB_SOUND: tab_sound(scale); break;
             case TAB_CONTROLS: tab_controls(scale); break;
-            case TAB_ADVANCED: tab_advanced(scale); break;
+            case TAB_ADVANCED: tab_advanced(scale, focus_test_row); break;
             }
             ImGui::EndTabItem();
         }
@@ -922,9 +1128,10 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
     if (ImGui::Button(cont, ImVec2(bw, 0))) set_open(0);
     ImGui::SameLine();
     if (ImGui::Button(quit, ImVec2(bw, 0))) gfx_window_request_close();
-    bool was_modal = g_modal || binds_modal();
+    bool popup = had_popup || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)
+                 || g_modal || binds_modal();
     if (g_tab != TAB_ADVANCED) g_modal = false;
-    if (!was_modal && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
+    if (!popup && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
         set_open(0);
     ImGui::End();
 }
@@ -987,7 +1194,11 @@ static void perf_tick(uint64_t now, const MenuTarget *t) {
         }
         g_perf_mode = m;
     }
-    if (g_perf_mode != 1) return;
+    bool generating = vk_fg_status() != nullptr;
+    if (g_perf_mode != 1 && !generating) {
+        g_perf_last_ns = 0;
+        return;
+    }
     uint64_t d = now - g_perf_last_ns;
     if (!g_perf_last_ns || d > 2000000000ull) {   // first frame, or a stall the window should not average in
         g_perf_win_ns = g_perf_max_ns = 0;
@@ -997,8 +1208,10 @@ static void perf_tick(uint64_t now, const MenuTarget *t) {
         g_perf_frames++;
         if (d > g_perf_max_ns) g_perf_max_ns = d;
         if (g_perf_win_ns >= 500000000ull) {
-            snprintf(g_perf_text, sizeof g_perf_text, menu_text(UI_PERF_LINE_FPS),   // frames on screen
-                     g_perf_frames * 1e9 / g_perf_win_ns * vk_fg_shown_ratio());
+            double rendered = g_perf_frames * 1e9 / g_perf_win_ns;
+            double displayed = rendered * vk_fg_shown_ratio();
+            if (generating) g_fg_rendered_fps = rendered, g_fg_displayed_fps = displayed;
+            snprintf(g_perf_text, sizeof g_perf_text, menu_text(UI_PERF_LINE_FPS), displayed);
             g_perf_win_ns = g_perf_max_ns = 0;
             g_perf_frames = 0;
         }
@@ -1056,12 +1269,17 @@ static void perf_picture(const MenuTarget *t, const ImVec4 &c) {
     char v[7][64];
     snprintf(v[0], sizeof v[0], menu_text(UI_MENU_OV_FMT_SIZE), t->width, t->height);
     snprintf(v[1], sizeof v[1], menu_text(UI_MENU_OV_FMT_SIZE), (unsigned)t->image_w, (unsigned)t->image_h);
-    snprintf(v[2], sizeof v[2], menu_text(UI_MENU_OV_FMT_SCENE), scene[0], scene[1], scene[0] * 100.0 / out[0]);
-    if (t->scaler == 2) {
-        int s = cfg_int("XC3_SHARPNESS");
+    res_render_dimensions(scene);
+    int scale = res_render_scale();
+    if (scene[0]) snprintf(v[2], sizeof v[2], menu_text(UI_MENU_OV_FMT_SCENE), scene[0], scene[1],
+                           scale ? (double)scale : scene[0] * 100.0 / out[0]);
+    else snprintf(v[2], sizeof v[2], "%s", menu_text(UI_MENU_RENDER_SCALE_GAME));
+    if (t->scaler == MENU_SCALE_FSR1) {
+        int s = cfg_int("XC3_WINDOW_SHARPNESS");
         snprintf(v[3], sizeof v[3], menu_text(UI_MENU_OV_FMT_FSR), s < 0 ? 0 : s > 100 ? 100 : s);
     } else {
-        snprintf(v[3], sizeof v[3], "%s", menu_text(t->scaler ? UI_MENU_OV_SCALE_BILINEAR : UI_MENU_OV_SCALE_NONE));
+        snprintf(v[3], sizeof v[3], "%s",
+                 menu_text(t->scaler == MENU_SCALE_BILINEAR ? UI_MENU_OV_SCALE_BILINEAR : UI_MENU_OV_SCALE_NONE));
     }
     double hz = frame_step_limit_hz();
     snprintf(v[4], sizeof v[4], "%s", menu_text(UI_MENU_OV_NONE));
@@ -1135,6 +1353,11 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         perf_cell(UI_MENU_OV_FRAME_MS, s.frame_ms_avg);
         perf_cell(UI_MENU_OV_MAX_MS, s.frame_ms_max);
         ImGui::EndTable();
+    }
+    if (vk_fg_status() && s.fps > 0) {
+        char rates[128];
+        snprintf(rates, sizeof rates, menu_text(UI_MENU_FRAME_GEN_RATES), (double)s.fps, s.fps * vk_fg_shown_ratio());
+        ImGui::TextUnformatted(rates);
     }
     float top = s.frame_ms_max > 50 ? s.frame_ms_max : 50;
     // as wide as the panel the tables size; the plot does not count toward that width, so the panel can still shrink
@@ -1241,8 +1464,9 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
         plat_mutex_unlock(&ev_lock);
     }
     ImGui_ImplVulkan_NewFrame();
+    bool had_popup = GImGui->OpenPopupStack.Size != 0;   // NewFrame can dismiss a dropdown on Esc or B
     ImGui::NewFrame();
-    if (open) layout_menu(t->width, t->height, scale);
+    if (open) layout_menu(*t, scale, had_popup);
     perf_draw(t, scale);
     ImGui::Render();
     if (open) g_save_pending = opt_save_tick(0);

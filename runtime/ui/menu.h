@@ -4,12 +4,14 @@
 // present path's command buffer.
 //
 // F1 or Esc on the keyboard and Minus and Plus held together (consumed in poll_merged, input_menu_gate in input.h) open it;
-// F1, Esc, B or "Continue" close it. While it is open the game gets no input (input_menu, input.h) and keeps running; the
-// cursor is released from the mouse camera. Tabs Screen, Game, Sound, Controls and Menu (L / R or Q / E switch them) hold
-// option rows (ui/option_rows.h) over the cfg settings; the bottom row has "Continue" and "Quit game".
+// F1, Esc, B or "Continue" close it. While it is open the game gets no input (input_menu, input.h) and keeps running;
+// the cursor is released from the mouse camera. It is a panel over the right third of the window, the full height; the
+// game stays visible and undimmed to its left. Tabs Display, Graphics, Game, Sound, Controls and Advanced (L / R or Q / E
+// switch them) hold option rows (ui/option_rows.h) over the cfg settings, each with its description under the list; the
+// bottom row has "Continue" and "Quit game".
 // Test hooks (ui/menu.cpp): XC3_MENU_TEST=<frame>[:<frames per page>] opens the menu at that presented frame and saves
-// one swapchain shot per tab into XC3_MENU_TEST_DIR; XC3_MENU_TEST_SET=<frame>:<key>=<value>[,...][;...] sets settings
-// at given frames without input (SAVE=1 writes xc3.ini).
+// one swapchain shot per tab into XC3_MENU_TEST_DIR, with the cursor on the row XC3_MENU_TEST_ROW names; XC3_MENU_TEST_SET=
+// <frame>:<key>=<value>[,...][;...] sets settings at given frames without input (SAVE=1 writes xc3.ini).
 //
 // Threads: the event functions are called by the window thread, menu_toggle by whichever thread polls the pad, the
 // overlay functions by the present path under its lock. ImGui itself runs on the present path only.
@@ -35,6 +37,8 @@ void menu_event_wheel(float dx, float dy);
 void menu_event_focus(int focused);
 
 // ---- the overlay, drawn into the swapchain image after the game image (gfx_present.c, present lock held)
+typedef enum { MENU_SCALE_1TO1, MENU_SCALE_BILINEAR, MENU_SCALE_FSR1 } MenuScale;
+
 typedef struct {
     VkInstance instance;
     VkPhysicalDevice phys;
@@ -44,7 +48,8 @@ typedef struct {
     VkFormat format;                      // of the swapchain image, a colour attachment
     uint32_t width, height;
     int image_w, image_h;                 // the game image this present shows (its crop)
-    int scaler;                           // how the last present scaled it to the window: 0 not, 1 bilinear blit, 2 FSR 1
+    int fitted_w, fitted_h;               // where the game image fits in the swapchain, excluding bars
+    MenuScale scaler;                     // the filter used by the last present
 } MenuTarget;
 // Lays out this frame's overlay; 1 when there is something to draw. frame: the presented frame (0 unknown). *shot: a
 // path when the test hook wants this frame's swapchain image saved, else NULL. The first open starts ImGui's Vulkan

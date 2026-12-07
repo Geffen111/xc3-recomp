@@ -105,7 +105,7 @@ int vk_fsr_record(VkCommandBuffer cb, unsigned slot, VkImage src, VkFormat fmt, 
                   VkImage dst, int dx, int dy, uint32_t dw, uint32_t dh);
 void vk_fsr_release(void);   // before the device goes away
 // Temporal upscaling in place of the game's scaled-scene reconstruction (vk_tup.c).
-enum { VK_TUP_OFF, VK_TUP_FSR3, VK_TUP_DLSS, VK_TUP_DLAA, VK_TUP_CMAA2 };
+enum { VK_TUP_OFF, VK_TUP_FSR3, VK_TUP_DLSS, VK_TUP_CMAA2 };
 // VK_TUP_COPY: the game's copy of the reconstruction's output towards the frame (not skipped).
 enum { VK_TUP_NONE, VK_TUP_FIRST, VK_TUP_MID1, VK_TUP_MID2, VK_TUP_MID3, VK_TUP_LAST, VK_TUP_COPY, VK_TUP_ROLES };
 typedef struct {
@@ -133,11 +133,13 @@ typedef struct {
     float c5[3];                                      // fp_c4[5].xyz linear-depth packing constants
 } VkTupTaaBypass;
 typedef struct {
-    VkTupImage meta_in, bokeh_in, near_in;            // packed linear depth (RGBA8), half-res bokeh (RGBA16F), near CoC (R16F)
+    VkTupImage meta_in, bokeh_in, near_in, rat_in;    // linear depth (RGBA8), bokeh (RGBA16F), near CoC (R16F), VS auto-focus ratTex
     float focus_far, inv_range, dof_strength, power;  // fp_c3[1].xyzw
+    float dofpam_x, dofpam_y;                         // fp_c3[2].xy (CAM_MODE=2 thin-lens f-stop & focal length)
     float dx, dy;                                     // fp_c3[3].xy
     float c1[3];                                      // fp_c1[0].xyz compiler constants
     float uv1_sb[4];                                  // vp_c3[0].xyzw: uv1 = uv0 * xy + zw
+    int thin_lens;                                    // 1: CAM_MODE=2 physical thin-lens (with bokeh.a)
 } VkTupCutDof;
 typedef struct {
     VkTupImage hdr_in, lut_in, exp_in;                // render-size HDR (R11G11B10F), 16^3 3D LUT (RGBA8), 1x1 exposure (R16F)
@@ -375,7 +377,9 @@ typedef struct {
     uint8_t fb_usage;              // created with ATTACHMENT_FEEDBACK_LOOP usage (VK_FEEDBACK_LAYOUT, attachable images)
     uint8_t fb_learned;            // a draw sampled it while it was a written attachment of the open pass: its passes
                                    // attach it in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (vk_exec.c vk_exec_pass_begin)
+    uint8_t shadow_scale;          // 1 normal, 2 or 4 when XC3_SHADOW_RES scales a D16 shadow map on the host
 } VkTexImage;
+uint32_t vk_shadow_res_scale(void);   // XC3_SHADOW_RES read once at boot: 1, 2, or 4
 const VkTexImage *vk_texture_get(const tex_t *t);   // created and made current; NULL for BUFFER or unmapped formats
 // A texture slot; a slot whose texture was finalized follows the live texture at the same storage (hle_nvn.c).
 const VkTexImage *vk_texture_by_id(int id, view_t *view, int *has_view);

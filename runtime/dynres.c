@@ -33,7 +33,10 @@ int dynres_on(void) {
     if (v != D.cfg_seen) {
         D.cfg_seen = v;
         int on = cfg_bool("XC3_DYNAMIC_RES");
-        if (on != D.on) rt_log("dynamic resolution %s", on ? "on: the game's own, from the GPU's time per frame" : "off");
+        if (on != D.on) {
+            if (on) D.last_total = 0, D.ema_ns = 0;
+            rt_log("dynamic resolution %s", on ? "on: the game's own, from the GPU's time per frame" : "off");
+        }
         D.on = on;
     }
     return D.on;

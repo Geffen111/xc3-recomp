@@ -12,7 +12,7 @@ layout(push_constant) uniform P {
     vec2 dir;     // (1, 0) horizontal, (0, 1) vertical
     float last;   // 0: write out_img; 1: write final_img
     float sharp;  // edge-stopping sharpness on relative depth difference
-    float pad0, pad1;
+    float strength, pad;
 } pc;
 
 void main() {
@@ -38,6 +38,8 @@ void main() {
     }
 
     float ao = clamp(sum / wsum, 0.0, 1.0);
-    if (pc.last > 0.5) imageStore(final_img, p, vec4(ao, ao, ao, 1.0));
-    else imageStore(out_img, p, vec4(ao, c.g, 0.0, 0.0));
+    if (pc.last > 0.5) {
+        float visibility = clamp(1.0 - pc.strength * (1.0 - ao), 0.0, 1.0);
+        imageStore(final_img, p, vec4(vec3(visibility), 1.0));
+    } else imageStore(out_img, p, vec4(ao, c.g, 0.0, 0.0));
 }

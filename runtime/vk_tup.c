@@ -1,5 +1,5 @@
-// Temporal upscaling in place of the game's own: XC3_UPSCALER=fsr3 runs AMD FidelityFX Super Resolution 3.1, dlss and
-// dlaa run NVIDIA DLSS (vk_sl.cpp), where the game reconstructs its scene.
+// Temporal upscaling in place of the game's own: XC3_UPSCALER=fsr3 runs AMD FidelityFX Super Resolution 3.1;
+// dlss runs NVIDIA DLSS (vk_sl.cpp), where the game reconstructs its scene.
 //
 // The game draws the scene and its post effects at half the game resolution (960x544 at 1920x1080; with the patch set
 // "scene", resolution.c, at the render scale instead), tonemaps it, and brings it to the game resolution with a 2x2
@@ -156,7 +156,7 @@ static struct {
     uint32_t tm_for_w, tm_for_h;
     VkImageView src_view[SLOTS][3];     // the game images' views each slot's last frame read
     VkImageView taa_view[SLOTS][2];     // cutscene TAA bypass depth + motion views
-    VkImageView dof_view[SLOTS][3];     // cutscene DoF composite meta + bokeh + near_coc views
+    VkImageView dof_view[SLOTS][4];     // cutscene DoF composite meta + bokeh + near_coc + ratTex views
     VkImageView bloom_view[SLOTS][2];   // cutscene Bloom (+ optional glare) views
     VkImageView tm_view[SLOTS][3];      // tonemap replacement hdr + 3D LUT + exposure views
     unsigned slot, taa_slot, dof_slot, bloom_slot, tm_slot;
@@ -173,9 +173,9 @@ static struct {
 int vk_tup_mode(void) {
     const char *u = cfg_value("XC3_UPSCALER");
     if (!strcmp(u, "cmaa2")) return VK_TUP_CMAA2;
-    int dlss = !strcmp(u, "dlss"), dlaa = !strcmp(u, "dlaa");
-    if ((dlss || dlaa) && vk_sl_ready()) return dlaa ? VK_TUP_DLAA : VK_TUP_DLSS;
-    return dlss || dlaa || !strcmp(u, "fsr3") ? VK_TUP_FSR3 : VK_TUP_OFF;
+    int dlss = !strcmp(u, "dlss");
+    if (dlss && vk_sl_ready()) return VK_TUP_DLSS;
+    return dlss || !strcmp(u, "fsr3") ? VK_TUP_FSR3 : VK_TUP_OFF;
 }
 
 int vk_tup_dither_on(void) {
@@ -194,7 +194,7 @@ int vk_tup_dither_on(void) {
 }
 
 static const char *mode_name(int m) {
-    return m == VK_TUP_DLSS ? "DLSS" : m == VK_TUP_DLAA ? "DLAA" : m == VK_TUP_CMAA2 ? "CMAA2" : "FSR 3";
+    return m == VK_TUP_DLSS ? "DLSS" : m == VK_TUP_CMAA2 ? "CMAA2" : "FSR 3";
 }
 
 static int knob(const char *key) {   // test keys, unset by default
@@ -452,16 +452,16 @@ static int init(VkCtx *c) {
     }
     if (!T.tm_pipe) rt_log("vk: anti-banding: tonemap pass could not be created");
 
-    // Cutscene output-resolution DoF composite (tup_cut_dof.comp): meta + bokeh + near_coc + hdr_inout.
-    VkDescriptorSetLayoutBinding dofb[4];
-    for (uint32_t i = 0; i < 4; i++)
+    // Cutscene output-resolution DoF composite (tup_cut_dof.comp): meta + bokeh + near_coc + ratTex + hdr_inout.
+    VkDescriptorSetLayoutBinding dofb[5];
+    for (uint32_t i = 0; i < 5; i++)
         dofb[i] = (VkDescriptorSetLayoutBinding){.binding = i, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-                                                 .descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                                 .descriptorType = i < 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
                                                                          : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
     VkDescriptorSetLayoutCreateInfo dofdci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                               .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
-                                              .bindingCount = 4, .pBindings = dofb};
-    VkPushConstantRange dofpr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 64};
+                                              .bindingCount = 5, .pBindings = dofb};
+    VkPushConstantRange dofpr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 80};
     VkPipelineLayoutCreateInfo dofli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                         .pSetLayouts = &T.dof_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &dofpr};
     VkShaderModuleCreateInfo dofmi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof tup_cut_dof_spv,
@@ -1217,7 +1217,7 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
     float dt = T.last_ns && now > T.last_ns ? (float)((now - T.last_ns) / 1e6) : 16.7f;
     if (dt > 100) dt = 100;
     T.last_ns = now;
-    int sharp = cfg_int("XC3_SHARPNESS");
+    int sharp = cfg_int("XC3_SCENE_SHARPNESS");
     if (sharp < 0) sharp = 0;
     if (sharp > 100) sharp = 100;
     uint32_t ffx_col_fmt = fp16_io ? FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT : FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
@@ -1272,7 +1272,7 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
                   oi = {out_img->image, out_img->view, sl_fmt, ow, oh, u, 0, 0};
         rec_drain();   // as for FSR: Streamline records straight into the command buffer
         ok = dlss_tagged = vk_sl_evaluate(cb, vk_fg_frame(), &ci, &di, &mi, &oi, f->jitter, d.cameraNear,
-                                          d.cameraFovAngleVertical, T.reset, mode == VK_TUP_DLAA, f->hdr);
+                                          d.cameraFovAngleVertical, T.reset, f->hdr);
     }
     if (ok && vk_fg_mode() != VK_FG_OFF) {
         // Frame generation reads the same prepared depth and motion (vk_fg.c), recorded after the upscaler's reads.
@@ -1360,7 +1360,7 @@ int vk_tup_record(VkCommandBuffer cb, const VkTupFrame *f) {
     if (T.logged_mode != mode) {
         T.logged_mode = mode;
         const char *u = cfg_value("XC3_UPSCALER");
-        int asked_sl = !strcmp(u, "dlss") || !strcmp(u, "dlaa");
+        int asked_sl = !strcmp(u, "dlss");
         rt_log("vk: %s runs in place of the game's reconstruction, %ux%u to %ux%u%s", mode_name(mode), rw, rh, ow, oh,
                mode == VK_TUP_FSR3 && asked_sl ? " (DLSS and DLAA need Streamline, which only starts with the game)" : "");
     }
@@ -1580,15 +1580,19 @@ int vk_tup_tonemap(VkCommandBuffer cb, const VkTupTonemap *m) {
 int vk_tup_cut_dof(VkCommandBuffer cb, const VkTupCutDof *d) {
     VkCtx *c = vk_ctx();
     if (!T.ok || !T.dof_pipe || !T.lin_sampler || !T.out_fp16.image || !T.ow || !T.oh ||
-        !d->meta_in.image || !d->bokeh_in.image || !d->near_in.image)
+        !d->meta_in.image || !d->bokeh_in.image)
         return 0;
+    int has_near = d->near_in.image != VK_NULL_HANDLE;
+    int has_rat = d->rat_in.image != VK_NULL_HANDLE;
     unsigned s = T.dof_slot++ % SLOTS;
-    for (int k = 0; k < 3; k++)
+    for (int k = 0; k < 4; k++)
         if (T.dof_view[s][k]) vkDestroyImageView(c->device, T.dof_view[s][k], NULL), T.dof_view[s][k] = VK_NULL_HANDLE;
     T.dof_view[s][0] = src_view(c, &d->meta_in, d->meta_in.format, VK_IMAGE_ASPECT_COLOR_BIT);
     T.dof_view[s][1] = src_view(c, &d->bokeh_in, d->bokeh_in.format, VK_IMAGE_ASPECT_COLOR_BIT);
-    T.dof_view[s][2] = src_view(c, &d->near_in, d->near_in.format, VK_IMAGE_ASPECT_COLOR_BIT);
-    if (!T.dof_view[s][0] || !T.dof_view[s][1] || !T.dof_view[s][2]) return 0;
+    if (has_near) T.dof_view[s][2] = src_view(c, &d->near_in, d->near_in.format, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (has_rat) T.dof_view[s][3] = src_view(c, &d->rat_in, d->rat_in.format, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (!T.dof_view[s][0] || !T.dof_view[s][1] || (has_near && !T.dof_view[s][2]) || (has_rat && !T.dof_view[s][3]))
+        return 0;
 
     const VkImageLayout G = VK_IMAGE_LAYOUT_GENERAL;
     const VkPipelineStageFlags2 ALL = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, CS = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -1596,35 +1600,46 @@ int vk_tup_cut_dof(VkCommandBuffer cb, const VkTupCutDof *d) {
             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     barrier(cb, d->bokeh_in.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, CS,
             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    barrier(cb, d->near_in.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, CS,
-            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    if (has_near)
+        barrier(cb, d->near_in.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, CS,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    if (has_rat)
+        barrier(cb, d->rat_in.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, CS,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     barrier(cb, T.out_fp16.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, ALL, VK_ACCESS_2_MEMORY_WRITE_BIT, CS,
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
-    // meta_in (packed 24-bit linear depth in RGBA8) MUST be nearest-sampled; bokeh and near CoC use linear filtering.
-    VkDescriptorImageInfo ii[4] = {{T.sampler, T.dof_view[s][0], G}, {T.lin_sampler, T.dof_view[s][1], G},
-                                   {T.lin_sampler, T.dof_view[s][2], G}, {VK_NULL_HANDLE, T.out_fp16.view, G}};
-    VkWriteDescriptorSet wd[4];
-    for (uint32_t i = 0; i < 4; i++)
+    // meta_in (packed 24-bit linear depth) and rat_in (auto-focus texture) use nearest; bokeh and near CoC use linear.
+    VkDescriptorImageInfo ii[5] = {{T.sampler, T.dof_view[s][0], G}, {T.lin_sampler, T.dof_view[s][1], G},
+                                   {T.lin_sampler, has_near ? T.dof_view[s][2] : T.dof_view[s][0], G},
+                                   {T.sampler, has_rat ? T.dof_view[s][3] : T.dof_view[s][0], G},
+                                   {VK_NULL_HANDLE, T.out_fp16.view, G}};
+    VkWriteDescriptorSet wd[5];
+    for (uint32_t i = 0; i < 5; i++)
         wd[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = i,
                                        .descriptorCount = 1, .pImageInfo = &ii[i],
-                                       .descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                       .descriptorType = i < 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
                                                                : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    uint32_t flags = (d->thin_lens ? 1u : 0u) | (has_rat ? 2u : 0u) | (has_near ? 4u : 0u) |
+                     (!d->thin_lens && d->c1[1] > 0.0f && d->dx > 0.0f && d->dy > 0.0f ? 8u : 0u);
     struct {
         int32_t w, h;
         float focus_far, inv_range, dof_strength, power;
         float dx, dy;
-        float c1_x, c1_y, c1_z, pad0;
+        float c1_x, c1_y, c1_z;
+        uint32_t flags;
         float uv1_sb[4];
+        float dofpam_x, dofpam_y, pad1, pad2;
     } pc = {
         (int32_t)T.ow, (int32_t)T.oh,
         d->focus_far, d->inv_range, d->dof_strength, d->power,
         d->dx, d->dy,
-        d->c1[0], d->c1[1], d->c1[2], 0.0f,
+        d->c1[0], d->c1[1], d->c1[2], flags,
         {d->uv1_sb[0], d->uv1_sb[1], d->uv1_sb[2], d->uv1_sb[3]},
+        d->dofpam_x, d->dofpam_y, 0.0f, 0.0f,
     };
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.dof_pipe);
-    rec_push(T.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.dof_layout, 0, 4, wd);
+    rec_push(T.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, T.dof_layout, 0, 5, wd);
     vkCmdPushConstants(cb, T.dof_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(cb, (T.ow + 7) / 8, (T.oh + 7) / 8, 1);
 
@@ -1633,7 +1648,8 @@ int vk_tup_cut_dof(VkCommandBuffer cb, const VkTupCutDof *d) {
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     barrier(cb, d->meta_in.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, 0, ALL, 0);
     barrier(cb, d->bokeh_in.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, 0, ALL, 0);
-    barrier(cb, d->near_in.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, 0, ALL, 0);
+    if (has_near) barrier(cb, d->near_in.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, 0, ALL, 0);
+    if (has_rat) barrier(cb, d->rat_in.image, VK_IMAGE_ASPECT_COLOR_BIT, G, G, CS, 0, ALL, 0);
     return 1;
 }
 
@@ -1787,7 +1803,7 @@ void vk_tup_release(void) {
             if (T.src_view[s][k]) vkDestroyImageView(c->device, T.src_view[s][k], NULL);
         for (int k = 0; k < 2; k++)
             if (T.taa_view[s][k]) vkDestroyImageView(c->device, T.taa_view[s][k], NULL);
-        for (int k = 0; k < 3; k++)
+        for (int k = 0; k < 4; k++)
             if (T.dof_view[s][k]) vkDestroyImageView(c->device, T.dof_view[s][k], NULL);
         for (int k = 0; k < 2; k++)
             if (T.bloom_view[s][k]) vkDestroyImageView(c->device, T.bloom_view[s][k], NULL);
@@ -1834,23 +1850,23 @@ static float halton_seq(uint32_t i, uint32_t base) {
 }
 
 static void tup_jitter_hook(Cpu *c) {
-    int mode = vk_tup_mode();
-    if (mode == VK_TUP_OFF || __atomic_load_n(&halton_off, __ATOMIC_ACQUIRE)) return;
     if (c->x[20] != 0) return;   // main 3D view only
     uint64_t scene_cfg = c->x[23];
     uint64_t view = c->x[9];
     if (!scene_cfg || !view) return;
     // Only override gameplay 2x2 TUP mode (scene_cfg + 0x20b0 != 0); cutscenes already use XC3's Halton(2,3) table.
     if (!*(const uint8_t *)(uintptr_t)(scene_cfg + 0x20b0)) return;
+    uint32_t rw = *(const uint32_t *)(uintptr_t)(view + 0x34);
+    uint32_t rh = *(const uint32_t *)(uintptr_t)(view + 0x38);
+    if (rw >= 64 && rh >= 64) res_note_scene(rw, rh);
+    int mode = vk_tup_mode();
+    if (mode == VK_TUP_OFF || __atomic_load_n(&halton_off, __ATOMIC_ACQUIRE)) return;
     if (mode == VK_TUP_CMAA2) {
         c->v[0] = 0;
         c->v[1] = 0;
         return;
     }
-    uint32_t rw = *(const uint32_t *)(uintptr_t)(view + 0x34);
-    uint32_t rh = *(const uint32_t *)(uintptr_t)(view + 0x38);
     if (rw < 320 || rh < 180) return;
-
     unsigned out[2], scene[2];
     res_sizes(out, scene);
     // AMD FSR 3 / NVIDIA DLSS standard phase count: ceil(8 * (out_w / rw)^2), clamped to [8, 64].

@@ -229,7 +229,6 @@ void binds_rows(float scale) {
     int layout = shown_layout();
     opt_group(UI_BINDS_GROUP_BUTTONS);
     opt_text(UI_BINDS_HELP);
-    opt_bind_header(UI_BINDS_COL_KEY1, UI_BINDS_COL_KEY2, UI_BINDS_COL_PAD);
     for (int a : kButtons) row_action(a, m, layout);
     opt_group(UI_BINDS_GROUP_MOVE);
     for (int a : kMove) row_action(a, m, layout);

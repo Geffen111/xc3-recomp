@@ -256,8 +256,15 @@ uint64_t res_heap_extra_kib(void);                         // added to the HeapD
 int res_heapdef_build(const void *in, size_t n, void **out, size_t *out_n);   // the HeapDef table (.byml.zs) with
                                                            // the grown heaps, malloc'd; 0 = cannot (logged)
 void res_heapdef_served(void);                             // romfs.c serves the grown table
-int res_scene_on(void);                                    // the scaled-scene path is on (render_scale, dlaa)
-int res_scene_whole(void);                                 // the scene draws at the full game resolution (dlaa at start)
+int res_scene_on(void);                                    // the scaled-scene path is on (render_scale, cmaa2)
+int res_scene_whole(void);                                 // the scene draws at the full game resolution
+void res_scene_sync(void);                                 // poll cfg_version() and update 3D render scale live
+int res_render_scale(void);                                // active render scale in percent, or 0 for game-controlled
+int res_render_scale_limit(void);                          // maximum scale for the configured output's target size
+int res_render_scale_pending(void);                        // changed target sizes take effect after restart
+int res_output_pending(void);                              // the configured base output differs from the one at startup
+void res_note_scene(unsigned w, unsigned h);              // viewport of the last gameplay scene
+void res_render_dimensions(unsigned scene[2]);            // fixed or observed size, zeros until observed in Game mode
 float res_ui_fit(void);                                    // horizontal scale of the interface, 1 at 16:9 or narrower
 void res_init(void);                                       // after rt_patches_init: the patch page and the sets
 void res_sizes(unsigned out[2], unsigned scene[2]);      // the output and scene sizes in effect (the game's own
@@ -265,6 +272,7 @@ void res_sizes(unsigned out[2], unsigned scene[2]);      // the output and scene
 // ---- code patches (patches.c) and the frame step (frame_rate.c)
 void rt_patches_init(void);                                // after ldr_load: switches from the environment, the patch
                                                            // page committed; logs the sets
+void rt_patches_sync(void);                                // polls live graphics-mod cfg keys on cfg_version change
 int rt_patch_set(const char *name);                        // index of a set of generated patches.h, -1 if absent
 int rt_patch_enabled(int set);                             // the set is on (0 for -1)
 void rt_patch_disable(int set);                            // before the guest starts: a set needs another that is off
