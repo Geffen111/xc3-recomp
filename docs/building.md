@@ -49,8 +49,14 @@ hactool reads `-k <prod.keys>`; MSYS2 shells set `HOME`, which hides its default
 
 ## Build
 
-From the repository root, in PowerShell. Every step that depends on the game version takes it as `<ver>`: `v143` for
-1.4.3 or `v121` for 1.2.1. The tools default to `v121` when `--version` is left out. Saves load on either version.
+From the repository root, in PowerShell, with `C:\msys64\ucrt64\bin` first on PATH. The supported game is the base
+game 1.0.0 (title id `010074F013262000`) with update 2.2.1 (`010074F013262800`, v720896). The build tools call this
+version `upd`: its files go to `build\extracted\upd`, `generated\upd` and `build\upd`. The expected hashes are
+`tools/data/expected-xc3-1.0.0.json` and `tools/data/expected-xc3-2.2.1.json`.
+
+`tools\extract.py`, the `v0`/`v112`/`v121`/`v143` version names and `tools/data/expected-v*.json` are left over from
+XCX Recomp, the project this one was forked from. Run on an XC3 dump, `extract.py` stops with "Base game is not XC3
+1.0.0", because it checks against XCX's hashes. Use `tools\extract_xc3.py` (step 3) instead.
 
 1. Python environments (once). `.venv` runs the lifter and the build; `.venv-py314` runs the extraction scripts, which
    need the stdlib `compression.zstd` of Python 3.14:
@@ -62,63 +68,70 @@ From the repository root, in PowerShell. Every step that depends on the game ver
    uv pip install --python .venv-py314/Scripts/python.exe -r tools/requirements-py314.txt
    ```
 
-2. Copy `config.example.toml` to `config.local.toml` and set the paths to your base game, the update and your console's
-   keys file. `config.local.toml` is ignored by git. The tools read the keys file themselves.
-
-3. Extract and verify. This writes `build\extracted\v0` (1.0.0) and `build\extracted\<ver>` for each update in
-   `updates`, identified by its hash; a hash mismatch stops the run:
+2. hactool (once; no game files), see [hactool](#hactool) above:
 
    ```powershell
-   .venv-py314\Scripts\python tools\extract.py
+   .venv\Scripts\python tools\build_hactool.py
    ```
 
-4. Shader translator (once; no game files). This publishes `build\xlate\xc3_xlate.exe`:
+3. Extract and verify. This writes `build\extracted\v0\exefs` (1.0.0), and `build\extracted\upd\exefs` with the merged
+   base and update RomFS in `build\extracted\upd\romfs`. Each `--dlc` file goes to `build\extracted\upd\aoc\<index>`.
+   Every hash is checked; a mismatch stops the run. Allow about 55 GB free while it runs:
+
+   ```powershell
+   .venv-py314\Scripts\python tools\extract_xc3.py --base <base.nsp> --update <update-2.2.1.nsp> --keys <prod.keys> [--dlc <dlc.nsp> ...]
+   ```
+
+   It takes the paths as arguments and does not read `config.local.toml`.
+
+4. Shader translator (once; no game files). It needs the .NET SDK and the Visual Studio Build Tools (NativeAOT links
+   with them). This publishes `build\xlate\xc3_xlate.exe`:
 
    ```powershell
    .venv\Scripts\python tools\build_xlate.py
    ```
 
-5. Lift the modules to C, write the RomFS half of the frame-rate patches, then compile and link `build\<ver>\xc3.exe`:
+5. Lift the modules to C with the 2.2.1 patch sets, then compile and link `build\upd\xc3.exe`:
 
    ```powershell
-   .venv\Scripts\python recomp\gen.py --exefs build\extracted\<ver>\exefs --out generated\<ver> --patches recomp\patches-<ver>.txt
-   .venv-py314\Scripts\python tools\make_romfs_patches.py --version <ver>
-   .venv\Scripts\python tools\build_game.py --version <ver>
+   .venv\Scripts\python recomp\gen.py --exefs build\extracted\upd\exefs --out generated\upd --patches recomp\patches-upd.txt
+   .venv\Scripts\python tools\build_game.py --version upd --expected tools\data\expected-xc3-2.2.1.json
    ```
 
-   Lifting takes about 15 s, a clean compile about 200 s on 24 threads; later builds recompile only what changed.
-   `--patches` builds in the frame-rate, resolution and other patch sets, switchable at run time. The link copies
+   `--expected` is required: without it `build_game.py` looks for XCX's hash file of the version and fails. Lifting
+   takes about 40 s, a clean compile about 140 s on 12 threads; later builds recompile only what changed. The link copies
    `SDL3.dll`, `libiconv-2.dll` and `libopus-0.dll` next to the exe.
 
-6. Prepare the shaders (once per build folder and translator). It needs `refs\MacNativeGames` (`tools\fetch_refs.sh`)
-   for the shared shader list:
+6. Copy the translator next to the exe, then prepare the shaders (once per build folder and translator):
 
    ```powershell
-   .venv-py314\Scripts\python tools\prepare_shaders.py build\<ver> --version <ver>
+   Copy-Item build\xlate\xc3_xlate.exe, build\xlate\xc3_xlate.id build\upd
+   .venv-py314\Scripts\python tools\prepare_shaders.py build\upd
    ```
 
-   Without this step the first launch compiles shaders and pipelines during play and stutters until the caches fill.
-   The step also appends the shipped pipeline list (`tools/data/pipeline-keys-xc3-2.2.1.bin.gz`, recorded by map-jump
-   tours, [controls.md](controls.md)) to the build's `pipeline-keys.bin`, so the first start builds those pipelines
-   at boot and first visits do not stop for them.
+   This translates every shader the game ships (about 43,000 variants) and builds them into the GPU driver's cache,
+   about 5 minutes. Without it the first launch compiles shaders and pipelines during play and stutters until the
+   caches fill. The step also appends the shipped pipeline list (`tools/data/pipeline-keys-xc3-2.2.1.bin.gz`, recorded
+   by map-jump tours, [controls.md](controls.md)) to the build's `pipeline-keys.bin`, so the first start builds those
+   pipelines at boot and first visits do not stop for them.
    The AMD driver keeps its pipeline cache per exe path and holds a limited amount: preparing another build folder can
    evict this one's. `xc3.exe --warm-shaders` rebuilds it from the shader cache.
 
 7. Run. Keep the window in the foreground; an unfocused window stalls the game.
 
    ```powershell
-   build\<ver>\xc3.exe
+   build\upd\xc3.exe
    ```
 
 Settings live in `xc3.ini` next to `xc3.exe` ([xc3.ini.example](../xc3.ini.example) lists them). Saves go to
-`build\profile` for `v121` and `build\profile-<ver>` for other versions (`build_game.py --profile` changes it).
+`build\profile-upd` (`build_game.py --profile` changes it).
 
 ### Portable folder
 
-`.venv\Scripts\python tools\package_build.py --version <ver>` writes `build\<ver>-portable`, which runs on another of
-your machines without MSYS2, Python or .NET. `romfs.bin` stays out unless you pass `--with-romfs`; otherwise put it in
-`romfs\` next to the exe or point `XC3_ROMFS` at its folder. Run `xc3.exe --prepare-shaders` once in the copied
-folder. The folder holds code and data derived from your game: for your own machines only.
+`tools\package_build.py` is still XCX's: it expects `build\<version>\romfs-patches` (from XCX's
+`make_romfs_patches.py`) and `build\extracted\firmware\shared-fonts`, which the XC3 steps above do not write, so it
+does not package an XC3 build yet. To play on another machine, use the [installer](installer.md), which builds the game
+there.
 
 ## Linux (in progress)
 
@@ -164,7 +177,7 @@ Before a commit:
 
 - `python tools/check_content.py --staged`: nothing game-derived is staged. CI runs the same check;
   `git config core.hooksPath .githooks` runs it before each local commit and refuses pushes to `master` or `main`.
-- `build\<ver>\xc3.exe --selftest`: layout, dispatch table and host-function registry, without game files.
+- `build\upd\xc3.exe --selftest`: layout, dispatch table and host-function registry, without game files.
 
 The lifter (`recomp/`) and the CPU headers (`runtime/cpu.h`, `runtime/simd.h`) are checked against Unicorn. Every lifter
 change passes these, all run with `.venv`:
@@ -177,13 +190,27 @@ change passes these, all run with `.venv`:
 | `tests\diff\func.py` | whole functions as the generator emits them, loops, jump tables and calls included (calls go to a stub that checks the registers at the call) | yes |
 | `tests\flags_check.py` | the function-local flag helpers of `runtime\cpu.h` against its packed ones | no |
 | `tests\excl_mt.py` | the exclusive monitor helpers under contention and ABA, on several threads | no |
-| `tests\jumptables_check.py` | `recomp/jumptables.py` against a Unicorn oracle; must report 0 disagreements, on 1.4.3 too | yes |
+| `tests\jumptables_check.py --exefs build\extracted\upd\exefs` | `recomp/jumptables.py` against a Unicorn oracle; must report 0 disagreements (its default `--exefs` is XCX's `v121`) | yes |
+
+Known failures with 2.2.1, so a change is judged against them rather than against a clean run:
+
+- `tests\excl_mt.py` (on master): the three ABA cases (32, 64 and 128 bits). The monitor helpers in `runtime\cpu.h`
+  compare values with a compare-and-swap, so a store exclusive cannot see another thread change the value and change
+  it back. The contention cases pass.
+- `tests\jumptables_check.py` (on master; the lifter is unchanged by the open PRs): 3 disagreements, one at main
+  `br 1fc1a0` and two at sdk `br 494c9c` and `br 494cf8`.
+- `--probe-loader` (7 failures: XCX's import tables and relocations), `--probe-services` (179: overrides of functions
+  XC3 does not import) and `--probe-nvn` (1: "4 op kinds were not recorded"), seen on master with eighteen open PRs
+  merged.
 
 Runtime probes, each a mode of `xc3.exe` (the list is at the top of `runtime/main.c`): `--probe-kernel`,
-`--probe-vkexec`, `--probe-nvn-tex` and `--probe-shader` cover most runtime changes.
+`--probe-vkexec`, `--probe-nvn-tex` and `--probe-shader` cover most runtime changes. `--probe-vkexec` and
+`--probe-shader` read `build\upd\shaders\jobs.json`, the list of shaders met in play. Play once, then write the list
+with `.venv-py314\Scripts\python tools\shader_census.py --version upd --played`; before that both probes fail with
+"jobs.json not found".
 
-Shaders: `.venv-py314\Scripts\python tools\shader_census.py --version <ver> --translate` extracts every Maxwell shader
-to `build\<ver>\shaders\` and runs it through the translator and `spirv-val`; failure groups go to `failures.txt`.
+Shaders: `.venv-py314\Scripts\python tools\shader_census.py --version upd --translate` extracts every Maxwell shader
+to `build\upd\shaders\` and runs it through the translator and `spirv-val`; failure groups go to `failures.txt`.
 `tools\xlate_smoke.py` checks the translator alone, without game files.
 
 ## Reverse engineering (optional)
