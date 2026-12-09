@@ -292,6 +292,18 @@ static void init_image(Tex *e, VkCommandBuffer cb) {
     }
 }
 
+uint32_t vk_shadow_res_scale(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        int v = cfg_int("XC3_SHADOW_RES");
+        if (v >= 4) cached = 4;
+        else if (v >= 2) cached = 2;
+        else cached = 1;
+        rt_log("vk: shadow map resolution %ux (XC3_SHADOW_RES=%d)", (unsigned)cached, v);
+    }
+    return (uint32_t)cached;
+}
+
 // defer_init: the caller records the image's first transition (init_image or alias_copy).
 static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     static volatile int32_t n_unmapped, n_unsupported, n_failed, n_unbound;
@@ -324,6 +336,19 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     if (levels > most) levels = most;
     uint32_t samples = d->samples > 1 ? (uint32_t)d->samples : 1;
     if (samples > 1) levels = 1;
+    // Scale square D16 shadow maps (>= 512: 1024x1024 CSM cascades 0/1/2 + cached tiles, 1536x1536 / 512x512 character
+    // shadow maps) in host device-local VRAM without consuming guest pool memory. Leaves 256x256 cascade 3 unscaled.
+    uint32_t shadow_scale = 1;
+    if (d->format == NVN_FORMAT_DEPTH16 && type == VK_IMAGE_TYPE_2D && samples == 1 && levels == 1 && layers == 1 &&
+        w == h && w >= 512) {
+        uint32_t want = vk_shadow_res_scale();
+        uint32_t max_dim = c->props.limits.maxImageDimension2D;
+        if (want > 1 && (uint64_t)w * want <= max_dim) {
+            shadow_scale = want;
+            w *= shadow_scale;
+            h *= shadow_scale;
+        }
+    }
     VkFormatFeatureFlags ff = features_of(f.vk);
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     int ds = f.depth || f.stencil;
@@ -373,7 +398,7 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     e->f = f;
     e->pub.addr = k->addr;
     VkImage img = VK_NULL_HANDLE;
-    if (nvn_gpu_only(k->addr)) {   // storage in a physical or virtual pool: alias the pool memory (section 3.2)
+    if (shadow_scale == 1 && nvn_gpu_only(k->addr)) {   // storage in a physical or virtual pool: alias the pool memory (section 3.2)
         if (vkCreateImage(c->device, &ci, NULL, &img) == VK_SUCCESS && !bind_pool_memory(c, e, img, L.size)) {
             vkDestroyImage(c->device, img, NULL);
             img = VK_NULL_HANDLE;
@@ -415,6 +440,7 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     p->bound = e->bound_to != NULL;
     p->block_views = (uint8_t)block_views;
     p->fb_usage = (uint8_t)fb_usage;
+    p->shadow_scale = (uint8_t)shadow_scale;
 
     if (!defer_init) {
         init_image(e, vk_upload_begin());
@@ -1028,7 +1054,10 @@ static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view) {
         e = NULL;
         for (Tex *p = nvn_hm_get(&by_addr, &k.addr); p; p = p->next_at) {
             if (p->released) continue;
-            if (!any) any = p;
+            // A newly streamed CPU texture can be registered before its first draw creates
+            // an image. Only redirect it across formats or sizes to a later occupant of
+            // its storage. Older compatible views can still supply an aliased render.
+            if (!any && (p->t.serial >= s->t.serial || !tex_mirrored(&s->t))) any = p;
             if (same_but_swizzle(&p->key, &k)) { e = p; break; }
             if (!shape && same_shape(&p->key, &k)) shape = p;
         }
@@ -1612,11 +1641,96 @@ void vk_sampler_register(int id, const samp_par *s) {
     unlock();
 }
 
+// Forced anisotropic filtering (XC3_ANISO = game | 2 | 4 | 8 | 16, live) and negative mip LOD bias (auto
+// log2(render_scale) when FSR 3 / DLSS upscales + manual XC3_MIP_BIAS in -2.0..0.0, live). Compare samplers (shadow
+// maps), min/max reduction samplers, point samplers, and all-clamped post-process/UI samplers keep the game's values.
+static float aniso_force;
+static float mip_bias_add;
+
+static int aniso_applies(const samp_par *p) {
+    int tiled = (p->ws == NVN_WRAP_MODE_REPEAT || p->ws == NVN_WRAP_MODE_MIRRORED_REPEAT) &&
+                (p->wt == NVN_WRAP_MODE_REPEAT || p->wt == NVN_WRAP_MODE_MIRRORED_REPEAT);
+    return tiled && !p->cmp_mode && !p->reduction && p->magf == NVN_MAG_FILTER_LINEAR &&
+           (p->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST || p->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR);
+}
+
+static int mip_bias_applies(const samp_par *p) {
+    int any_repeat = (p->ws == NVN_WRAP_MODE_REPEAT || p->ws == NVN_WRAP_MODE_MIRRORED_REPEAT) ||
+                     (p->wt == NVN_WRAP_MODE_REPEAT || p->wt == NVN_WRAP_MODE_MIRRORED_REPEAT);
+    return any_repeat && !p->cmp_mode && !p->reduction && p->magf == NVN_MAG_FILTER_LINEAR &&
+           (p->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST || p->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR) &&
+           p->lod_max > 0.5f;
+}
+
+void vk_sampler_aniso(float level) {
+    lock();
+    if (level != aniso_force) {
+        aniso_force = level;
+        for (int i = 0; i < nsslots; i++) sslots[i].s = sslots[i].sp = VK_NULL_HANDLE;
+        samp_gen++;
+    }
+    unlock();
+}
+
+static void vk_sampler_mip_bias(float bias) {
+    lock();
+    if (bias != mip_bias_add) {
+        mip_bias_add = bias;
+        for (int i = 0; i < nsslots; i++) sslots[i].s = sslots[i].sp = VK_NULL_HANDLE;
+        samp_gen++;
+    }
+    unlock();
+}
+
+void vk_aniso_sync(void) {
+    static unsigned seen;
+    static int inited;
+    unsigned v = cfg_version();
+    if (inited && v == seen) return;
+    inited = 1, seen = v;
+    const char *s = cfg_value("XC3_ANISO");
+    int lvl = s && strcmp(s, "game") ? atoi(s) : 0;
+    if (lvl != 2 && lvl != 4 && lvl != 8 && lvl != 16) lvl = 0;
+    vk_sampler_aniso((float)lvl);
+    static int last_logged = -1;
+    if (lvl != last_logged) {
+        last_logged = lvl;
+        if (lvl) rt_log("vk: anisotropic filtering: %dx", lvl);
+        else if (s && *s) rt_log("vk: anisotropic filtering: game default");
+    }
+
+    // Automatic mip LOD bias for temporal upscalers (FSR 3 / DLSS): log2(render_scale) keeps textures sampled at
+    // output-pixel density instead of lower render-resolution mip levels. Manual XC3_MIP_BIAS adds on top.
+    float auto_bias = 0.0f;
+    const char *up = cfg_value("XC3_UPSCALER");
+    if (up && (!strcmp(up, "fsr3") || !strcmp(up, "dlss"))) {
+        const char *rs = cfg_value("XC3_RENDER_SCALE");
+        int pct = rs ? atoi(rs) : 0;
+        if (pct >= 25 && pct < 100) auto_bias = log2f((float)pct / 100.0f);
+        else if (!rs || !strcmp(rs, "game")) auto_bias = -0.5f;   // Switch default ~70% dynamic scale
+    }
+    float manual = (float)cfg_double("XC3_MIP_BIAS");
+    if (!(manual <= 0.0f)) manual = 0.0f;
+    if (manual < -2.0f) manual = -2.0f;
+    float total = auto_bias + manual;
+    if (total < -3.0f) total = -3.0f;
+    total = roundf(total * 100.0f) * 0.01f;
+    if (fabsf(total) < 0.005f) total = 0.0f;
+    vk_sampler_mip_bias(total);
+    static float last_bias = 1.0f;
+    if (total != last_bias) {
+        last_bias = total;
+        rt_log("vk: texture mip bias: %.2f (auto %.2f, manual %.2f)", total, auto_bias, manual);
+    }
+}
+
 // Caller holds the lock.
 static VkSampler sampler_for(VkCtx *c, const samp_par *s) {
     samp_par k;
     memset(&k, 0, sizeof k);
     k = *s;
+    if (aniso_force >= 2 && aniso_applies(&k)) k.aniso = aniso_force;
+    if (mip_bias_add != 0.0f && mip_bias_applies(&k)) k.lod_bias += mip_bias_add;
     VkSampler v = (VkSampler)nvn_hm_get(&samplers, &k);
     if (!v) {
         v = make_sampler(c, &k);

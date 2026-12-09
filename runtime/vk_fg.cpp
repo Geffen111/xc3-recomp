@@ -3,7 +3,7 @@
 //
 // Both generators work from the inputs the temporal upscaler (vk_tup.c) prepares for its own use: the game's depth
 // (0 near, 1 at infinity) and motion vectors (UV offsets to the previous frame) at the render size, with the camera's
-// jitter, near plane and field of view. Without a temporal upscaler (upscaler = fsr or bilinear) there are none and
+// jitter, near plane and field of view. With TMAA or CMAA2 there are no such inputs and
 // nothing is generated. Each frame has an id (vk_fg_frame): the replay records frame id, queueing its present closes
 // it (vk_backend.c present_image), and the present thread presents it later, while the replay may already record the
 // next one; inputs and presents are matched by the id, never by "the newest".
@@ -121,9 +121,9 @@ int vk_fg_mode(void) {
         F.mode = !strcmp(v, "dlss") ? VK_FG_DLSS : !strcmp(v, "fsr") ? VK_FG_FSR : VK_FG_OFF;
         if (F.mode != VK_FG_OFF) {
             const char *u = cfg_value("XC3_UPSCALER");
-            int temporal = !strcmp(u, "fsr3") || !strcmp(u, "dlss") || !strcmp(u, "dlaa");
+            int temporal = !strcmp(u, "fsr3") || !strcmp(u, "dlss");
             rt_log("frame generation: %s%s", F.mode == VK_FG_DLSS ? "NVIDIA DLSS Frame Generation" : "AMD FSR 3",
-                   temporal ? "" : " asked for, but the upscaler is not temporal (fsr3, dlss or dlaa): no inputs, off");
+                   temporal ? "" : " asked for, but it needs temporal input (fsr3 or dlss)");
         }
     }
     return F.mode;

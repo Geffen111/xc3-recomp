@@ -240,6 +240,8 @@ void mem_init(void) {
     // depends on XC3_APP_POOL and on the resolution settings (resolution.c decides them once, on this first call).
     cfg_init();
     const char *pool = cfg_get("XC3_APP_POOL");
+    const char *dd = cfg_get("XC3_DRAW_DIST_PATCH");
+    uint64_t dd_extra = (!dd || strcmp(dd, "0") != 0) ? (256ull << 20) : 0;
     L = (RtGuestLayout){
         .aslr = {low, RT_ADDRESS_LIMIT - low},
         .stack = {low + STACK_OFF, STACK_SIZE},
@@ -247,7 +249,7 @@ void mem_init(void) {
         .alias = {alias, ALIAS_SIZE},
         .kernel = {RT_KERNEL_BASE, RT_KERNEL_SIZE},
         .hostfn = {RT_HOSTFN_BASE, RT_HOSTFN_SIZE},
-        .pool = pool ? strtoull(pool, NULL, 0) : DEFAULT_POOL + res_heap_extra_bytes(),   // resolution.c
+        .pool = pool ? strtoull(pool, NULL, 0) : DEFAULT_POOL + res_heap_extra_bytes() + dd_extra,
     };
     if (!L.pool) rt_fatal("memory: XC3_APP_POOL is 0");
 }

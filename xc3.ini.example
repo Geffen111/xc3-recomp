@@ -130,26 +130,31 @@
 # (and window_size the same), for example 2560x1080 or 3440x1440 (21:9) or 5120x1440 (32:9): the 3D view widens and
 # keeps its height, so the sides show more of the world. The settings menu (F1) lists the wide sizes on a wide monitor.
 # output_res = 1920x1080
-# 3D render scale: the scene's size relative to the game resolution: game (the game's own: half the game resolution,
-# rebuilt to the full size by its 2x2 temporal reconstruction or by a temporal upscaler) or a fixed percentage from
-# 25 to 99; 100 or more is the same as game. With a temporal upscaler the DLSS modes are 67 (quality), 58 (balanced),
-# 50 (performance) and 33 (ultra performance); the menu names them. The interface stays at the game resolution. For supersampling, set output_res above window_size. Read at
-# start.
+# 3D render scale: game (the game's own scene size) or a fixed 25 to 100 percent, which applies live. CMAA2 uses 100
+# percent when set to game. With DLSS, 100 percent selects DLAA. The DLSS upscaling presets are 67 (quality), 58
+# (balanced), 50 (performance) and 33 (ultra performance). Above 100 percent, up to 200, the game allocates larger
+# output buffers at restart. Supersampling includes the HUD. The final image is scaled to the display as usual.
 # render_scale = game
 # Dynamic resolution, the game's own: the 3D scene draws smaller (down to 70 % per side) while the GPU cannot keep up
 # with the frame rate limit, and whole again when it can. Best with a temporal upscaler. Changes take effect at once.
 # dynamic_res = 0
-# Upscaler. fsr (AMD FSR 1) or bilinear scale the picture to the window when the window is larger than the game
-# resolution. The temporal upscalers rebuild the 3D scene in place of the game's own 2x2 reconstruction, from the
+# Anti-aliasing and upscaling. tmaa keeps the game's own temporal anti-aliasing and reconstruction. cmaa2 uses spatial
+# anti-aliasing. The temporal upscalers rebuild the 3D scene in place of the game's own 2x2 reconstruction, from the
 # game's depth, motion vectors and camera jitter, from the scene at half the game resolution (render_scale = game)
 # or at render_scale. fsr3 is AMD FSR 3.1 and needs AMD's amd_fidelityfx_vk.dll next to xc3.exe. dlss is NVIDIA DLSS super
-# resolution; dlaa draws the scene at the full game resolution (render_scale is then left out) and has DLSS only
-# smooth it. Both need an NVIDIA RTX card and NVIDIA's Streamline DLLs next to xc3.exe, and a switch to them takes a
-# restart; without them they fall back to fsr3. python tools/fetch_upscalers.py <folder of xc3.exe> puts all the DLLs
-# there. With a temporal upscaler the window scales bilinearly. sharpness (0 = off, 100 = most) sets FSR 1's RCAS and
-# FSR 3's sharpening. Other changes while the game runs take effect at once.
-# upscaler = fsr
-# sharpness = 80
+# resolution and dlss with render_scale = 100 uses DLAA. Old upscaler = dlaa selects this same native preset.
+# DLSS needs an NVIDIA RTX card and NVIDIA's Streamline DLLs next to xc3.exe, and a switch to it may take a restart.
+# When Streamline is unavailable, the game uses fsr3. python tools/fetch_upscalers.py <folder of xc3.exe> puts all the DLLs
+# there. Other changes while the game runs take effect at once.
+# upscaler = tmaa
+# Window Adapting Filter, available with tmaa and cmaa2. fsr (AMD FSR 1) scales and sharpens the finished image when
+# the window is larger than the game resolution. bilinear blends neighboring pixels when resizing. Temporal upscalers
+# always use bilinear filtering for window scaling. Old upscaler = fsr or bilinear selects tmaa and supplies the
+# corresponding filter when window_filter is unset.
+# window_filter = fsr
+# Independent sharpness for FSR 1 and FSR 3 (0 = off, 100 = most). If unset, each inherits the old sharpness setting.
+# window_sharpness = 80
+# scene_sharpness = 80
 # The DLSS model: default (NVIDIA's per mode: K for dlaa, quality and balanced, M for performance, L for ultra
 # performance), or k, j, l or m for that model in every mode (j: slightly less ghosting behind moving characters,
 # a little more flicker than k). Changes take effect at once.
@@ -185,6 +190,26 @@
 # With frame_gen = dlss: frames shown per drawn frame, 2 to 6. 3 and above are NVIDIA's Multi Frame Generation and need
 # an RTX 50 card, up to what it supports; others stay at 2. At 4, fps_limit = 240 draws 60. Changes take effect at once.
 # frame_gen_multi = 2
+
+[graphics]
+# Ambient occlusion: tssao uses the game's own AO. xegtao uses the alternative compute renderer.
+# TSSAO uses its original half-resolution result, or full for depth-aware reconstruction at scene resolution.
+# XeGTAO low uses half resolution; medium, high and ultra use full resolution and progressively more samples.
+# Strength is independent from quality (0 = no shading, 100 = default, 200 = strongest). All settings apply live.
+# ao = tssao
+# ao_tssao_quality = original
+# ao_tssao_strength = 100
+# ao_xegtao_quality = medium
+# ao_xegtao_strength = 100
+
+[graphics mods]
+# Distance multipliers take effect while playing. 1.0 is the console default for each.
+# Terrain, props and structures (0.5..10.0).
+# draw_distance = 1.0
+# Enemies and NPCs (0.5..3.0).
+# enemy_distance = 1.0
+# Grass and ground foliage (0.5..10.0).
+# grass_distance = 1.0
 
 [language]
 # Language: a Windows locale such as de-DE, or a Switch code (en-US, ja, zh-Hant, ...). Default: the Windows locale.

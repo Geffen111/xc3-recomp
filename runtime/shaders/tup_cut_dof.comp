@@ -1,0 +1,86 @@
+// Output-resolution Depth of Field composite for cutscene linear-HDR temporal upscaling (runtime/vk_tup.c).
+// Mirrors all variants of XC3's DoF composite (f_7000f6f548) on T.out_fp16 in-place:
+//   - CAM_MODE == 1 (linear focus distance, 6a04bc13 / 22d20ea0 / 34c719fa / e4deaa71 / f9938091)
+//   - CAM_MODE == 2 (physical thin-lens with bokeh.a, 2e653026 / 27ef1dd1 / 5843c00e / 84b2519e)
+//   - AUTO_FOCUS != 0 (samples VS-bound 1x1 ratTex at UV (0.5, 0.5) for live focus_far / inv_range)
+//   - Optional near-field CoC (R16F) and optional 4-neighbor depth-edge dilation.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D meta_in;
+layout(set = 0, binding = 1) uniform sampler2D bokeh_in;
+layout(set = 0, binding = 2) uniform sampler2D near_in;
+layout(set = 0, binding = 3) uniform sampler2D rat_in;
+layout(set = 0, binding = 4, rgba16f) uniform image2D hdr_inout;
+
+layout(push_constant) uniform Params {
+    ivec2 size;
+    float focus_far;
+    float inv_range;
+    float dof_strength;
+    float power;
+    float dx;
+    float dy;
+    float c1_x;
+    float c1_y;
+    float c1_z;
+    uint flags;        // bit 0: thin_lens (CAM_MODE=2), bit 1: auto_focus (rat_in), bit 2: has_near, bit 3: dilate
+    vec4 uv1_sb;
+    float dofpam_x;    // fp_c3[2].x (f-stop scale)
+    float dofpam_y;    // fp_c3[2].y (focal length)
+    float pad1;
+    float pad2;
+} pc;
+
+float unpack_depth(vec3 m) {
+    return fma(m.b, pc.c1_x, fma(m.g, 31.875, m.r * 0.125));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+
+    vec2 uv0 = (vec2(p) + 0.5) / vec2(pc.size);
+    vec2 uv1 = fma(uv0, pc.uv1_sb.xy, pc.uv1_sb.zw);
+
+    vec2 af = ((pc.flags & 2u) != 0u) ? textureLod(rat_in, vec2(0.5, 0.5), 0.0).rg : vec2(pc.focus_far, pc.inv_range);
+    float focus_d = af.x;
+    float inv_r   = af.y;
+
+    float d0 = unpack_depth(textureLod(meta_in, uv0, 0.0).rgb);
+    float coc = 0.0;
+    if ((pc.flags & 1u) != 0u) {
+        // CAM_MODE == 2: physical thin-lens CoC
+        float f_mm  = focus_d * 1000.0;
+        float fa    = f_mm * pc.dofpam_x;
+        float denom = (f_mm * fa) / (pc.dofpam_y * pc.dofpam_y - fa * 0.0329999998);
+        float c_raw = clamp((d0 - focus_d) / denom * 30303.0293, 0.0, 1.0);
+        coc = (c_raw > 0.0) ? clamp(pow(c_raw, pc.power), 0.0, 1.0) : 0.0;
+    } else {
+        // CAM_MODE == 1: linear focus-distance CoC
+        float c_raw = clamp((d0 - focus_d) * inv_r, 0.0, 1.0);
+        coc = (c_raw > 0.0) ? pow(c_raw, pc.power) : 0.0;
+        if ((pc.flags & 8u) != 0u && coc <= pc.c1_y) {
+            float sum = 0.0;
+            float n1 = clamp((unpack_depth(textureLod(meta_in, uv0 + vec2( pc.dx, 0.0), 0.0).rgb) - focus_d) * inv_r, 0.0, 1.0);
+            if (n1 > pc.c1_z) sum += n1;
+            float n2 = clamp((unpack_depth(textureLod(meta_in, uv0 + vec2(-pc.dx, 0.0), 0.0).rgb) - focus_d) * inv_r, 0.0, 1.0);
+            if (n2 > pc.c1_z) sum += n2;
+            float n3 = clamp((unpack_depth(textureLod(meta_in, uv0 + vec2(0.0,  pc.dy), 0.0).rgb) - focus_d) * inv_r, 0.0, 1.0);
+            if (n3 > pc.c1_z) sum += n3;
+            float n4 = clamp((unpack_depth(textureLod(meta_in, uv0 + vec2(0.0, -pc.dy), 0.0).rgb) - focus_d) * inv_r, 0.0, 1.0);
+            if (n4 > pc.c1_z) sum += n4;
+            if (sum > 0.0) coc = clamp(sum, 0.0, 1.0);
+        }
+    }
+
+    float near_c = ((pc.flags & 4u) != 0u) ? clamp(textureLod(near_in, uv1, 0.0).r * 2.0, 0.0, 1.0) : 0.0;
+    vec4 bokeh = textureLod(bokeh_in, uv1, 0.0);
+    float alpha = clamp(near_c + coc, 0.0, 1.0);
+    if ((pc.flags & 1u) != 0u) alpha *= bokeh.a;
+    alpha *= pc.dof_strength;
+
+    vec3 cur = imageLoad(hdr_inout, p).rgb;
+    imageStore(hdr_inout, p, vec4(mix(cur, bokeh.rgb, alpha), 1.0));
+}

@@ -60,7 +60,7 @@ static void mesa_cache_beside_exe(void) {
 // extensions its features ask for. Switching to DLSS in the menu later takes a restart.
 static int wants_dlss(void) {
     const char *u = cfg_value("XC3_UPSCALER");
-    return u && (!strcmp(u, "dlss") || !strcmp(u, "dlaa"));
+    return !strcmp(u, "dlss");
 }
 
 static int create_instance(void) {

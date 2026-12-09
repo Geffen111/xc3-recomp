@@ -1,0 +1,39 @@
+#version 450
+// CMAA2 Pass 3: resolve per-pixel deferred blend lists and write final anti-aliased colors.
+layout(local_size_x = 64, local_size_y = 1) in;
+
+layout(set = 0, binding = 0, rgba8) uniform writeonly image2D u_dst;
+layout(set = 0, binding = 1, r32ui) uniform readonly uimage2D u_head;
+
+layout(std430, set = 0, binding = 2) readonly buffer Ctrl {
+    uint proc_gx, proc_gy, proc_gz, shape_count;
+    uint apply_gx, apply_gy, apply_gz, blend_count;
+    uint head_count;
+} ctrl;
+
+layout(std430, set = 0, binding = 3) readonly buffer HeadList {
+    uint head_coords[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer BlendNodes {
+    uvec2 nodes[];
+};
+
+void main() {
+    uint hidx = gl_GlobalInvocationID.x;
+    if (hidx >= ctrl.head_count) return;
+    uint packed = head_coords[hidx];
+    ivec2 pos = ivec2(int(packed >> 16u), int(packed & 0xffffu));
+
+    uint idx = imageLoad(u_head, pos).r;
+    vec3 sum = vec3(0.0);
+    int count = 0;
+    while (idx != 0xffffffffu && count < 16) {
+        uvec2 node = nodes[idx];
+        sum += unpackUnorm4x8(node.x).rgb;
+        idx = node.y;
+        count++;
+    }
+    if (count > 0)
+        imageStore(u_dst, pos, vec4(sum / float(count), 1.0));
+}

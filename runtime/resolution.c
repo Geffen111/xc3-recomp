@@ -18,9 +18,9 @@
 //
 // XC3_RENDER_SCALE sets the share of the game resolution the 3D scene draws in. The game has a scaled-scene path that
 // play never uses: the patch set "scene" (recomp/patches-upd.txt) turns it on with both factors from the patch page's
-// +0x58 and +0x5c, and the game draws the scene in that part of its full-size targets. The scale is fixed, from 25 to
-// 99 %; 100 or more, or "game", leaves the set off and the scene whole. Supersampling is a game resolution above the
-// window's.
+// +0x58 and +0x5c, and the game draws the scene in that part of its full-size targets. Above 100%, the targets
+// themselves grow at boot and the scene draws at their full size. The present scales the completed picture to the
+// window, so the interface is supersampled along with the scene.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,41 +33,77 @@
 
 #define BASE_W 1920
 #define BASE_H 1080
+#define MAX_W 7680
+#define MAX_H 4320
+#define MAX_SCALE 200
 // Where each version keeps the table; res_init takes the one that holds the shipped sizes.
 static const uint64_t TABLES[] = {0x14dfd8c /* 2.2.1 */, 0x119ec0c /* 1.0.0 */};
 
 static struct {
     int decided;
+    unsigned base_w, base_h;
     unsigned ow, oh;   // output (docked)
     int on;            // res_init wrote the table
     int scale;         // XC3_RENDER_SCALE in percent, 0 for the game's own
+    int supersample;   // target size as a percentage of the requested game output, fixed at boot
+    int live_scale;    // the last scene scale requested within the current targets
 } R;
+static uint64_t observed_scene;
 
 static int parse(const char *s, unsigned *w, unsigned *h) {
     char tail;
-    return s && sscanf(s, "%ux%u%c", w, h, &tail) == 2 && *w >= 640 && *h >= 360 && *w <= 7680 && *h <= 4320;
+    return s && sscanf(s, "%ux%u%c", w, h, &tail) == 2 && *w >= 640 && *h >= 360 && *w <= MAX_W && *h <= MAX_H;
+}
+
+static int parse_render_scale(int log_bad) {
+    const char *s = cfg_value("XC3_RENDER_SCALE");
+    long pct = strtol(s, NULL, 10);
+    if (pct >= 25) return pct > MAX_SCALE ? MAX_SCALE : (int)pct;
+    if (log_bad && s && strcmp(s, "game"))
+        rt_log("resolution: XC3_RENDER_SCALE=%s is not game or a percentage from 25; the game's own", s);
+    return 0;
+}
+
+static void configured_output(unsigned *w, unsigned *h, int log_bad) {
+    const char *o = cfg_value("XC3_OUTPUT_RES");
+    if (parse(o, w, h)) {
+        *w &= ~3u;
+        *h &= ~3u;
+    } else {
+        *w = BASE_W;
+        *h = BASE_H;
+        if (log_bad)
+            rt_log("resolution: XC3_OUTPUT_RES=%s is not <width>x<height> in 640x360..7680x4320; 1920x1080", o);
+    }
+}
+
+static int supersample_limit(unsigned w, unsigned h) {
+    unsigned x = MAX_W * 100 / w, y = MAX_H * 100 / h;
+    unsigned limit = x < y ? x : y;
+    return limit < MAX_SCALE ? (int)limit : MAX_SCALE;
+}
+
+int res_render_scale_limit(void) {
+    unsigned w, h;
+    configured_output(&w, &h, 0);
+    return supersample_limit(w, h);
 }
 
 static void decide(void) {
     if (R.decided) return;
     R.decided = 1;
-    R.ow = BASE_W;
-    R.oh = BASE_H;
-    const char *o = cfg_value("XC3_OUTPUT_RES");
     unsigned w, h;
-    if (parse(o, &w, &h)) {
-        R.ow = w & ~3u;
-        R.oh = h & ~3u;
-    } else {
-        rt_log("resolution: XC3_OUTPUT_RES=%s is not <width>x<height> in 640x360..7680x4320; 1920x1080", o);
-    }
-    const char *s = cfg_value("XC3_RENDER_SCALE");
-    int pct = s ? atoi(s) : 0;
-    if (pct >= 25) {
-        R.scale = pct > 100 ? 100 : pct;
-    } else if (s && strcmp(s, "game")) {
-        rt_log("resolution: XC3_RENDER_SCALE=%s is not game or a percentage from 25; the game's own", s);
-    }
+    configured_output(&w, &h, 1);
+    R.base_w = w, R.base_h = h;
+    int pct = parse_render_scale(1), limit = supersample_limit(w, h);
+    R.supersample = pct <= 100 ? 100 : pct < limit ? pct : limit;
+    R.live_scale = pct > 100 ? 100 : pct;
+    R.ow = (w * (unsigned)R.supersample / 100) & ~3u;
+    R.oh = (h * (unsigned)R.supersample / 100) & ~3u;
+    if (R.supersample > 100)
+        rt_log("resolution: supersampling at %d %% (%ux%u game output from %ux%u)", R.supersample, R.ow, R.oh, w, h);
+    if (pct > 100 && pct > limit)
+        rt_log("resolution: supersampling capped at %d %% for a %ux%u output", limit, w, h);
 }
 
 // The scene's size at the fixed scale, rounded to multiples of 4. Raw TSSAO (sh_fe9492b01dfcde0f) gathers from the
@@ -86,40 +122,69 @@ static void scene_dims(unsigned ow, unsigned oh, int scale, unsigned *sw, unsign
     *sw = w, *sh = h;
 }
 
-// Switches the scaled scene on for an XC3_RENDER_SCALE below 100; otherwise the game draws it whole.
-static void scene_scale(void) {
+static int resolve_scene_scale(void) {
+    if (R.supersample > 100 || (!R.live_scale && !strcmp(cfg_value("XC3_UPSCALER"), "cmaa2"))) return 100;
+    return R.live_scale;
+}
+
+static void apply_scene_scale(int scale, int live) {
     int set = rt_patch_set("scene");
     uint8_t *page = rt_patch_page();
     if (set < 0 || !page) {
-        if (R.scale) rt_log("resolution: this build has no 3D render scale; the whole scene");
-        R.scale = 0;
+        if (!live && scale) rt_log("resolution: this build has no 3D render scale; the whole scene");
+        __atomic_store_n(&R.scale, 0, __ATOMIC_RELEASE);
         return;
     }
-    // DLAA (vk_tup.c) wants the scene at the full game resolution, which only the scaled path gives: the game's own
-    // path draws it at half the size and reconstructs it 2x2. So upscaler = dlaa switches the set on at factor 1.
-    const char *up = cfg_value("XC3_UPSCALER");
-    if (up && !strcmp(up, "dlaa")) {
-        if (R.scale && R.scale < 100) rt_log("resolution: upscaler = dlaa draws the scene whole; render_scale %d %% left out", R.scale);
-        R.scale = 100;
-    } else if (R.scale >= 100) {
-        R.scale = 0;
-    }
     unsigned sw, sh;
-    scene_dims(R.ow, R.oh, R.scale, &sw, &sh);
+    scene_dims(R.ow, R.oh, scale, &sw, &sh);
     // +0.5 before dividing so the game's truncating (int)(frame * factor) at main+0xed5b54 lands on exact sw, sh.
     float f[2] = {sw == R.ow ? 1.0f : (sw + 0.5f) / (float)R.ow,
                   sh == R.oh ? 1.0f : (sh + 0.5f) / (float)R.oh};
-    memcpy(page + 0x58, f, sizeof f);
-    rt_patch_switch(set, R.scale > 0);
-    if (R.scale) rt_log("resolution: 3D render scale %d %% (%ux%u)", R.scale, sw, sh);
+    uint64_t packed;
+    memcpy(&packed, f, sizeof packed);
+    __atomic_store_n((uint64_t *)(page + 0x58), packed, __ATOMIC_RELEASE);
+    rt_patch_switch(set, scale > 0);
+    __atomic_store_n(&R.scale, scale, __ATOMIC_RELEASE);
+    if (live) {
+        if (scale) rt_log("resolution: 3D render scale %d %% (%ux%u, live)", scale, sw, sh);
+        else rt_log("resolution: 3D render scale game (live)");
+    } else if (scale) {
+        rt_log("resolution: 3D render scale %d %% (%ux%u)", scale, sw, sh);
+    }
 }
 
-int res_scene_on(void) { return R.scale > 0; }
+// Switches the scaled scene on for an explicit scale or CMAA2; "game" leaves it off for the other modes.
+static void scene_scale(void) {
+    apply_scene_scale(resolve_scene_scale(), 0);
+}
 
-// The scene draws at the full game resolution: upscaler = dlaa when the game started. A switch to dlaa while the game
-// runs cannot give it: the factors scale the scene from its current size (the game's own half), not the frame's.
-int res_scene_whole(void) { return R.scale >= 100; }
+void res_scene_sync(void) {
+    if (!R.decided) return;
+    int pct = parse_render_scale(0);
+    if (pct <= 100 && R.supersample == 100) R.live_scale = pct;
+    int want = resolve_scene_scale();
+    int cur = __atomic_load_n(&R.scale, __ATOMIC_ACQUIRE);
+    if (want == cur) return;
+    apply_scene_scale(want, 1);
+}
 
+int res_scene_on(void) { return __atomic_load_n(&R.scale, __ATOMIC_ACQUIRE) > 0; }
+
+int res_scene_whole(void) { return __atomic_load_n(&R.scale, __ATOMIC_ACQUIRE) >= 100; }
+
+int res_render_scale(void) { return R.supersample > 100 ? R.supersample : __atomic_load_n(&R.scale, __ATOMIC_ACQUIRE); }
+
+int res_render_scale_pending(void) {
+    int pct = parse_render_scale(0), limit = res_render_scale_limit();
+    int wanted = pct <= 100 ? 100 : pct < limit ? pct : limit;
+    return wanted != R.supersample;
+}
+
+int res_output_pending(void) {
+    unsigned w, h;
+    configured_output(&w, &h, 0);
+    return w != R.base_w || h != R.base_h;
+}
 
 // World positions projected for the narrowed interface (patches-upd.txt, uifit) spread by the inverse of res_ui_fit, so
 // talk bubbles and markers stay on what they mark in the wider 3D view.
@@ -201,7 +266,21 @@ void res_init(void) {
 void res_sizes(unsigned out[2], unsigned scene[2]) {
     decide();
     out[0] = R.on ? R.ow : BASE_W, out[1] = R.on ? R.oh : BASE_H;
-    scene_dims(out[0], out[1], R.scale, &scene[0], &scene[1]);
+    scene_dims(out[0], out[1], __atomic_load_n(&R.scale, __ATOMIC_ACQUIRE), &scene[0], &scene[1]);
+}
+
+void res_note_scene(unsigned w, unsigned h) {
+    __atomic_store_n(&observed_scene, (uint64_t)h << 32 | w, __ATOMIC_RELAXED);
+}
+
+void res_render_dimensions(unsigned scene[2]) {
+    if (res_scene_on()) {
+        unsigned out[2];
+        res_sizes(out, scene);
+    } else {
+        uint64_t wh = __atomic_load_n(&observed_scene, __ATOMIC_RELAXED);
+        scene[0] = (uint32_t)wh, scene[1] = (uint32_t)(wh >> 32);
+    }
 }
 
 // The interface's horizontal scale on a frame wider than the game's 16:9 canvas (nvn_api_cmd.c ui_fit), 1 otherwise:

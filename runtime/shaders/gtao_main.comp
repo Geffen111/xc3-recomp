@@ -1,0 +1,188 @@
+#version 450
+// XeGTAO pass 2 (runtime/vk_ao.c): horizon-based Ground Truth Ambient Occlusion (Jimenez et al. 2016 / Intel
+// XeGTAO) from XC3's prefiltered linear-depth pyramid, respecting XC3's G-buffer material/toon exclusion mask.
+// Outputs (ao, linear_depth) for the depth-aware bilateral denoise pass.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D depth_mip;       // 4-mip R32F linear depth (nearest)
+layout(binding = 1) uniform sampler2D gbuf1_tex;       // G-buffer target 1 (RGBA8, material flags in .a)
+layout(binding = 2) uniform writeonly image2D out_img; // RG16F (or RGBA16F fallback): r = ao, g = linear_z
+
+layout(push_constant) uniform P {
+    vec4 proj;     // a, b (unused here), proj_x (1/tan(fovX/2)), proj_y (1/tan(fovY/2))
+    vec4 look;     // radius (m), power, fade_start (m), fade_end (m)
+    vec2 out_size; // output image size in pixels
+    vec2 src_size; // full scene depth size in pixels
+    float max_px;  // max screen-space radius in scene pixels
+    float lo;      // darkest AO floor (result = lo + (1 - lo) * vis)
+    int slices;    // horizon slice count (2..4)
+    int steps;     // steps per direction per slice (3..4)
+} pc;
+
+const float PI = 3.14159265359;
+const float HALF_PI = 1.57079632679;
+const float FAR_CLIP = 25000.0;
+
+// View-space position (camera looks down -Z, +X right, +Y up; Vulkan y-flip makes uv.y = 0 top).
+vec3 view_pos(vec2 uv, float z) {
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return vec3(ndc.x * z / pc.proj.z, ndc.y * z / pc.proj.w, -z);
+}
+
+// Reconstruct crisp view-space normal from 4-neighbor minimum-depth-difference cross product (XeGTAO).
+vec3 reconstruct_normal(vec2 uv, vec2 inv_src, float z_c, vec3 p_c) {
+    float z_l = textureLod(depth_mip, uv + vec2(-inv_src.x, 0.0), 0.0).r;
+    float z_r = textureLod(depth_mip, uv + vec2( inv_src.x, 0.0), 0.0).r;
+    float z_u = textureLod(depth_mip, uv + vec2(0.0, -inv_src.y), 0.0).r;
+    float z_d = textureLod(depth_mip, uv + vec2(0.0,  inv_src.y), 0.0).r;
+
+    vec3 p_l = view_pos(uv + vec2(-inv_src.x, 0.0), z_l);
+    vec3 p_r = view_pos(uv + vec2( inv_src.x, 0.0), z_r);
+    vec3 p_u = view_pos(uv + vec2(0.0, -inv_src.y), z_u);
+    vec3 p_d = view_pos(uv + vec2(0.0,  inv_src.y), z_d);
+
+    vec3 dx = abs(z_r - z_c) < abs(z_l - z_c) ? (p_r - p_c) : (p_c - p_l);
+    vec3 dy = abs(z_u - z_c) < abs(z_d - z_c) ? (p_u - p_c) : (p_c - p_d);
+    vec3 n = cross(dx, dy);
+    float len2 = dot(n, n);
+    return len2 > 1e-12 ? n * inversesqrt(len2) : vec3(0.0, 0.0, 1.0);
+}
+
+// Fast acos approximation (max error ~0.004 rad, matches XeGTAO).
+float fast_acos(float x) {
+    float ax = abs(x);
+    float res = -0.156583 * ax + HALF_PI;
+    res *= sqrt(max(1.0 - ax, 0.0));
+    return x >= 0.0 ? res : PI - res;
+}
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    if (pix.x >= int(pc.out_size.x) || pix.y >= int(pc.out_size.y)) return;
+
+    vec2 uv = (vec2(pix) + 0.5) / pc.out_size;
+    vec2 inv_src = 1.0 / pc.src_size;
+    // Snap to exact depth texel centre so half-res output never straddles two depth texels.
+    vec2 suv = (floor(uv * pc.src_size) + 0.5) * inv_src;
+
+    float z = textureLod(depth_mip, suv, 0.0).r;
+    if (z >= FAR_CLIP * 0.99 || z >= pc.look.w) {
+        imageStore(out_img, pix, vec4(1.0, z, 0.0, 0.0));
+        return;
+    }
+
+    // XC3's TSSAO mask (P0192, sh_ac438694af28b0fd): bit 3 set or low 3 bits == 2 or 5 (toon faces / excluded).
+    uint mat = uint(floor(textureLod(gbuf1_tex, suv, 0.0).a * 255.0 + 0.5));
+    uint m3 = mat & 7u;
+    if ((mat & 8u) != 0u || m3 == 2u || m3 == 5u) {
+        imageStore(out_img, pix, vec4(1.0, z, 0.0, 0.0));
+        return;
+    }
+
+    vec3 p_c = view_pos(suv, z);
+    vec3 normal = reconstruct_normal(suv, inv_src, z, p_c);
+    vec3 view_v = normalize(-p_c);
+    // Tiny push toward camera prevents self-occlusion on grazing slopes.
+    p_c += view_v * (z * 0.0012);
+
+    float world_r = pc.look.x;
+    float screen_r = clamp(world_r * pc.proj.z * 0.5 * pc.src_size.x / max(z, 0.05), 1.5, pc.max_px);
+    if (screen_r < 1.8) {
+        imageStore(out_img, pix, vec4(1.0, z, 0.0, 0.0));
+        return;
+    }
+
+    float falloff_range = world_r * 0.65;
+    float falloff_from = world_r * 0.35;
+    float falloff_mul = -1.0 / max(falloff_range, 1e-4);
+    float falloff_add = falloff_from / max(falloff_range, 1e-4) + 1.0;
+
+    float noise_slice = ign(vec2(pix));
+    float noise_step = ign(vec2(pix) + vec2(37.0, 17.0));
+
+    float vis_sum = 0.0;
+    float inv_slices = 1.0 / float(pc.slices);
+
+    for (int s = 0; s < pc.slices; s++) {
+        float phi = (float(s) + noise_slice) * PI * inv_slices;
+        vec2 omega = vec2(cos(phi), sin(phi));
+        // Screen-space direction: +omega.x is +X right, -omega.y maps view +Y up to UV -Y.
+        vec2 dir_uv = vec2(omega.x, -omega.y) * inv_src;
+
+        // Project normal onto the slice plane spanned by (omega_view, view_v).
+        vec3 dir_v = vec3(omega.x, omega.y, 0.0);
+        vec3 ortho_dir = dir_v - dot(dir_v, view_v) * view_v;
+        vec3 axis = normalize(cross(ortho_dir, view_v));
+        vec3 proj_n = normal - axis * dot(normal, axis);
+        float proj_n_len = length(proj_n);
+        if (proj_n_len < 1e-4) {
+            vis_sum += 1.0;
+            continue;
+        }
+        float cos_n = clamp(dot(proj_n, view_v) / proj_n_len, -1.0, 1.0);
+        float sign_n = dot(ortho_dir, proj_n) >= 0.0 ? 1.0 : -1.0;
+        float n_ang = sign_n * fast_acos(cos_n);
+        float sin_n = sin(n_ang);
+
+        // Tangent-plane horizon cosines: cos(n_ang + pi/2) = -sin(n_ang) for +omega, cos(pi/2 - n_ang) = +sin(n_ang) for -omega.
+        // Attenuating distant samples toward the tangent cosine (XeGTAO) instead of -1 preserves mid/wide-range occlusion.
+        float low_cos0 = -sin_n;
+        float low_cos1 =  sin_n;
+        float h_cos0 = low_cos0;
+        float h_cos1 = low_cos1;
+
+        for (int side = 0; side < 2; side++) {
+            float sgn = side == 0 ? 1.0 : -1.0;
+            float low_c = side == 0 ? low_cos0 : low_cos1;
+            float max_c = low_c;
+            for (int step_i = 0; step_i < pc.steps; step_i++) {
+                float t = (float(step_i) + noise_step) / float(pc.steps);
+                // Non-linear step distribution concentrates samples near contact creases while reaching wide radii.
+                float dist_px = max(1.0, t * t * screen_r);
+                vec2 sample_uv = suv + dir_uv * (sgn * dist_px);
+                if (sample_uv.x < 0.0 || sample_uv.x > 1.0 || sample_uv.y < 0.0 || sample_uv.y > 1.0) continue;
+
+                float mip = clamp(floor(log2(dist_px)) - 2.0, 0.0, 3.0);
+                float sz = textureLod(depth_mip, sample_uv, mip).r;
+                vec3 delta = view_pos(sample_uv, sz) - p_c;
+                float d2 = dot(delta, delta);
+                float dlen = sqrt(max(d2, 1e-8));
+
+                // XeGTAO distance falloff + foreground depth-jump rejection: true crevices have small 3D distance
+                // and modest front depth jump, while a foreground actor/structure floating in front of background
+                // ground has a large front jump and fades cleanly to zero instead of casting a dark halo.
+                float dz_front = max(dot(delta, view_v), 0.0);
+                float eff_dist = dlen + dz_front * 0.5;
+                float w = clamp(eff_dist * falloff_mul + falloff_add, 0.0, 1.0);
+                w *= w;
+                if (w <= 0.0) continue;
+
+                float sh_cos = dot(delta, view_v) / dlen;
+                sh_cos = mix(low_c, sh_cos, w);
+                max_c = max(max_c, sh_cos);
+            }
+            if (side == 0) h_cos0 = max_c;
+            else h_cos1 = max_c;
+        }
+
+        // Convert cosine horizons to angles clamped to [n - pi/2, n + pi/2].
+        float h1 = n_ang + max(-fast_acos(clamp(h_cos1, -1.0, 1.0)) - n_ang, -HALF_PI);
+        float h2 = n_ang + min( fast_acos(clamp(h_cos0, -1.0, 1.0)) - n_ang,  HALF_PI);
+
+        float iarc1 = (cos_n + 2.0 * h1 * sin_n - cos(2.0 * h1 - n_ang)) * 0.25;
+        float iarc2 = (cos_n + 2.0 * h2 * sin_n - cos(2.0 * h2 - n_ang)) * 0.25;
+        vis_sum += proj_n_len * (iarc1 + iarc2);
+    }
+
+    float vis = clamp(vis_sum * inv_slices, 0.0, 1.0);
+    vis = pow(vis, pc.look.y);
+
+    // Smooth far-distance fade out toward distant mountains/horizon.
+    float fade = 1.0 - smoothstep(pc.look.z, pc.look.w, z);
+    float ao = mix(1.0, pc.lo + (1.0 - pc.lo) * vis, fade);
+    imageStore(out_img, pix, vec4(clamp(ao, 0.0, 1.0), z, 0.0, 0.0));
+}

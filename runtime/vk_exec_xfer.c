@@ -93,10 +93,19 @@ static void event_cb(void *arg) {
 }
 
 // NVNcounterData = {counter, timestamp}; timestamps are Tegra 19.2 MHz ticks (the base of GetSystemTick).
-static void write_counter(uint64_t addr, uint64_t counter) {
-    uint64_t rec[2] = {counter, (uint64_t)((unsigned __int128)kern_now_ns() * 12 / 625)};
+static void write_counter_ts(uint64_t addr, uint64_t counter, uint64_t ns) {
+    uint64_t rec[2] = {counter, (uint64_t)((unsigned __int128)ns * 12 / 625)};
     memcpy((void *)(uintptr_t)addr, rec, sizeof rec);
 }
+
+static void write_counter(uint64_t addr, uint64_t counter) {
+    write_counter_ts(addr, counter, kern_now_ns());
+}
+
+// Pair start timestamps (slots 0 and 2, completion thread) so dynamic resolution's slot 1 writes exactly
+// T0 + dynres_report_ns() instead of double-counting the real wall-clock gap between slot 0's and slot 1's fences,
+// and slot 3 matches T2 so the second pair does not add an extra wall-clock frame time.
+static uint64_t dynres_pair_t0[2];
 
 static void counter_cb(void *arg) {
     uint64_t *addr = arg;
@@ -107,11 +116,24 @@ static void counter_cb(void *arg) {
 // XC3_GPU_TIME_TEST=<ms> (a test): each timestamp report runs that much later than the one before, so the game reads
 // its GPU as that much slower per report pair and its own dynamic resolution lowers the scene.
 static uint64_t ts_extra_ns;
-// Dynamic resolution (dynres.c): the frame's second report, later by the GPU time the game is to read.
+// Dynamic resolution (dynres.c): slots 0 & 2 record pair start times; slot 1 writes T0 + reported GPU time;
+// slot 3 writes T2 (zero delta on pair 2-3).
 static void counter_dynres_cb(void *arg) {
     uint64_t *a = arg;
-    uint64_t rec[2] = {0, (uint64_t)((unsigned __int128)(kern_now_ns() + dynres_report_ns()) * 12 / 625)};
-    memcpy((void *)(uintptr_t)*a, rec, sizeof rec);
+    unsigned slot = (unsigned)((*a >> 5) & 3);
+    uint64_t now = kern_now_ns();
+    if (slot == 0) {
+        dynres_pair_t0[0] = now;
+        write_counter_ts(*a, 0, now);
+    } else if (slot == 1) {
+        uint64_t base = dynres_pair_t0[0] ? dynres_pair_t0[0] : now;
+        write_counter_ts(*a, 0, base + dynres_report_ns());
+    } else if (slot == 2) {
+        dynres_pair_t0[1] = now;
+        write_counter_ts(*a, 0, now);
+    } else {
+        write_counter_ts(*a, 0, dynres_pair_t0[1] ? dynres_pair_t0[1] : now);
+    }
     free(a);
 }
 
@@ -470,7 +492,7 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
             test_ms = t ? atof(t) : 0;
             if (test_ms > 0) rt_log("vk: XC3_GPU_TIME_TEST: each timestamp report %.2f ms after the last", test_ms);
         }
-        if (p->type == NVN_COUNTER_TYPE_TIMESTAMP && ((p->addr >> 5) & 3) == 1 && dynres_on()) {
+        if (p->type == NVN_COUNTER_TYPE_TIMESTAMP && dynres_on()) {
             uint64_t *a = malloc(sizeof *a);
             if (!a) rt_fatal("vk: out of memory");
             *a = p->addr;
@@ -536,7 +558,7 @@ typedef struct {
 
 // Resolves tex, its view and a copy region to image coordinates. 0 (warned) when the copy cannot be replayed.
 static int sub_resolve(const tex_t *t, const view_t *v, int has_v, const NVNcopyRegion *r, int defaults_to_level,
-                       Sub *s) {
+                       int scale_shadow, Sub *s) {
     memset(s, 0, sizeof *s);
     if (!t) return 0;
     TexVkFormat f;
@@ -560,10 +582,11 @@ static int sub_resolve(const tex_t *t, const view_t *v, int has_v, const NVNcopy
     s->level = has_v && v->set_levels ? v->base_level : 0;
     s->layer0 = has_v && v->set_layers ? v->min_layer : 0;
     uint32_t lw = max1(img->width >> s->level), lh = max1(img->height >> s->level);
-    s->x = r->xoffset, s->y = r->yoffset, s->z = r->zoffset;
+    uint32_t sc = scale_shadow && img->shadow_scale > 1 ? img->shadow_scale : 1;
+    s->x = r->xoffset * (int32_t)sc, s->y = r->yoffset * (int32_t)sc, s->z = r->zoffset;
     s->nz = r->depth > 0 ? (uint32_t)r->depth : 1;
-    s->w = r->width > 0 ? (uint32_t)r->width : defaults_to_level ? (s->x < (int32_t)lw ? lw - (uint32_t)s->x : 0) : 0;
-    s->h = r->height > 0 ? (uint32_t)r->height : defaults_to_level ? (s->y < (int32_t)lh ? lh - (uint32_t)s->y : 0) : 0;
+    s->w = r->width > 0 ? (uint32_t)r->width * sc : defaults_to_level ? (s->x < (int32_t)lw ? lw - (uint32_t)s->x : 0) : 0;
+    s->h = r->height > 0 ? (uint32_t)r->height * sc : defaults_to_level ? (s->y < (int32_t)lh ? lh - (uint32_t)s->y : 0) : 0;
     int is3d = img->type == VK_IMAGE_TYPE_3D;
     uint32_t layers = is3d ? 1 : (uint32_t)s->z + s->nz, first = is3d ? 0 : s->layer0;
     if (s->level >= img->levels || s->x < 0 || s->y < 0 || s->z < 0 || !s->w || !s->h ||
@@ -618,7 +641,7 @@ static int buffer_side(const VkExec *ex, const Sub *s, uint64_t addr, uint64_t *
 
 static void copy_buffer_image(VkExec *ex, const p_copy_b2t *p, int to_image) {
     Sub s;
-    if (!sub_resolve(p->tex, &p->view, p->has_view, &p->r, 1, &s)) return;
+    if (!sub_resolve(p->tex, &p->view, p->has_view, &p->r, 1, 0, &s)) return;
     uint64_t size;
     VkBufferImageCopy c;
     VkMemSpan m;
@@ -635,8 +658,8 @@ static void copy_buffer_image(VkExec *ex, const p_copy_b2t *p, int to_image) {
 
 static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
     Sub s, d;
-    if (!sub_resolve(p->src, &p->sv, p->has_sv, &p->sr, 1, &s)) return;
-    if (!sub_resolve(p->dst, &p->dv, p->has_dv, &p->dr, 1, &d)) return;
+    if (!sub_resolve(p->src, &p->sv, p->has_sv, &p->sr, 1, 1, &s)) return;
+    if (!sub_resolve(p->dst, &p->dv, p->has_dv, &p->dr, 1, 1, &d)) return;
     d.nz = s.nz;
     int same_size = s.w == d.w && s.h == d.h;
     int same_format = s.img->format == d.img->format;
@@ -759,7 +782,7 @@ static void clear_tex(VkExec *ex, const p_clear_tex *p) {
     const tex_t *t = p->tex;
     if (!t) return;
     Sub s;
-    if (!sub_resolve(t, &p->view, p->has_view, &p->r, 1, &s)) return;
+    if (!sub_resolve(t, &p->view, p->has_view, &p->r, 1, 1, &s)) return;
     const VkTexImage *img = s.img;
     int is3d = img->type == VK_IMAGE_TYPE_3D;
     uint32_t lw = max1(img->width >> s.level), lh = max1(img->height >> s.level);

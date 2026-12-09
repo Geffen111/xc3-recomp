@@ -1,0 +1,28 @@
+// Output-resolution Bloom (+ optional Glare/Godrays) additive composite for cutscene linear-HDR temporal upscaling
+// (runtime/vk_tup.c). Mirrors XC3's 1-tex bloom (fs e1ebeaa2563de206: tex0 * scale) and 2-tex bloom+glare
+// (fs 97885163058621e2: tex0 * scale + tex1) on the upscaled linear-HDR image (T.out_fp16) in-place.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D bloom_in;
+layout(set = 0, binding = 1, rgba16f) uniform image2D hdr_inout;
+layout(set = 0, binding = 2) uniform sampler2D glare_in;
+
+layout(push_constant) uniform Params {
+    ivec2 size;
+    float scale;
+    float glare_scale;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+
+    vec2 uv = (vec2(p) + 0.5) / vec2(pc.size);
+    vec3 add = textureLod(bloom_in, uv, 0.0).rgb * pc.scale;
+    if (pc.glare_scale != 0.0)
+        add += textureLod(glare_in, uv, 0.0).rgb * pc.glare_scale;
+    vec3 cur = imageLoad(hdr_inout, p).rgb;
+    imageStore(hdr_inout, p, vec4(cur + add, 1.0));
+}

@@ -1,0 +1,45 @@
+#version 450
+// XeGTAO pass 3 (runtime/vk_ao.c): separable depth-aware bilateral spatial denoise (across, then down).
+// Strict relative-depth weighting stops occlusion from bleeding across foreground/background edges.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 3) uniform sampler2D in_tex;             // r = ao, g = linear_z (nearest)
+layout(binding = 2) uniform writeonly image2D out_img;    // RG16F (or RGBA16F) intermediate
+layout(binding = 4, rgba8) uniform writeonly image2D final_img;
+
+layout(push_constant) uniform P {
+    vec2 size;
+    vec2 dir;     // (1, 0) horizontal, (0, 1) vertical
+    float last;   // 0: write out_img; 1: write final_img
+    float sharp;  // edge-stopping sharpness on relative depth difference
+    float strength, pad;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.size.x) || p.y >= int(pc.size.y)) return;
+
+    vec2 px = 1.0 / pc.size;
+    vec2 uv = (vec2(p) + 0.5) * px;
+    vec2 c = textureLod(in_tex, uv, 0.0).rg;
+
+    float sum = c.r;
+    float wsum = 1.0;
+    float inv_z = 1.0 / max(c.g, 1e-3);
+
+    for (int i = -3; i <= 3; i++) {
+        if (i == 0) continue;
+        vec2 s = textureLod(in_tex, uv + pc.dir * float(i) * px, 0.0).rg;
+        float g = exp(-float(i * i) / 4.5);
+        float dz = abs(s.g - c.g) * inv_z;
+        float w = g * exp(-pc.sharp * dz);
+        sum += s.r * w;
+        wsum += w;
+    }
+
+    float ao = clamp(sum / wsum, 0.0, 1.0);
+    if (pc.last > 0.5) {
+        float visibility = clamp(1.0 - pc.strength * (1.0 - ao), 0.0, 1.0);
+        imageStore(final_img, p, vec4(vec3(visibility), 1.0));
+    } else imageStore(out_img, p, vec4(ao, c.g, 0.0, 0.0));
+}

@@ -56,6 +56,69 @@ int probe_cfg(void) {
     CHECK(cfg_load(path) == 0, "missing file is not an error");
     CHECK(cfg_get("XC3_FPS60") == NULL, "missing file leaves no keys");
 
+    // Older upscaler settings also chose the filter for the finished image.
+    plat_setenv("XC3_UPSCALER", NULL);
+    plat_setenv("XC3_WINDOW_FILTER", NULL);
+    CHECK(EQ(cfg_value("XC3_UPSCALER"), "tmaa") && EQ(cfg_value("XC3_WINDOW_FILTER"), "fsr"),
+          "window filter: default scene and presentation modes");
+    static const char legacy[] = "[display]\nupscaler = bilinear\n";
+    CHECK(plat_file_write(path, legacy, sizeof legacy - 1) && cfg_load(path), "load legacy upscaler");
+    CHECK(EQ(cfg_value("XC3_UPSCALER"), "tmaa") && EQ(cfg_value("XC3_WINDOW_FILTER"), "bilinear"),
+          "window filter: legacy bilinear keeps TMAA and bilinear scaling");
+    plat_setenv("XC3_UPSCALER", "fsr");
+    CHECK(EQ(cfg_value("XC3_UPSCALER"), "tmaa") && EQ(cfg_value("XC3_WINDOW_FILTER"), "fsr"),
+          "window filter: legacy FSR environment override keeps TMAA and FSR 1");
+    plat_setenv("XC3_WINDOW_FILTER", "bilinear");
+    CHECK(EQ(cfg_value("XC3_WINDOW_FILTER"), "bilinear"), "window filter: explicit filter wins over a legacy mode");
+    plat_setenv("XC3_UPSCALER", NULL);
+    plat_setenv("XC3_WINDOW_FILTER", NULL);
+    cfg_set("XC3_UPSCALER", "fsr3");
+    CHECK(cfg_save_to(path) && cfg_load(path) && EQ(cfg_get("XC3_WINDOW_FILTER"), "bilinear"),
+          "window filter: saving a scene mode change preserves a legacy filter for later");
+    cfg_set("XC3_UPSCALER", "cmaa2");
+    CHECK(EQ(cfg_value("XC3_WINDOW_FILTER"), "bilinear"), "window filter: survives switching back to a native mode");
+    cfg_set("XC3_WINDOW_FILTER", "fsr");
+    cfg_set("XC3_UPSCALER", "tmaa");
+    cfg_set("XC3_UPSCALER", "cmaa2");
+    CHECK(cfg_save_to(path) && cfg_load(path) && EQ(cfg_value("XC3_WINDOW_FILTER"), "fsr"),
+          "window filter: explicit FSR 1 persists independently of the scene mode");
+
+    static const char legacy_dlss[] = "[display]\nupscaler = dlaa\nrender_scale = 67\nsharpness = 35\n";
+    plat_setenv("XC3_RENDER_SCALE", NULL);
+    plat_setenv("XC3_SHARPNESS", NULL);
+    plat_setenv("XC3_SCENE_SHARPNESS", NULL);
+    plat_setenv("XC3_WINDOW_SHARPNESS", NULL);
+    CHECK(plat_file_write(path, legacy_dlss, sizeof legacy_dlss - 1) && cfg_load(path), "load legacy DLAA");
+    CHECK(EQ(cfg_value("XC3_UPSCALER"), "dlss") && EQ(cfg_value("XC3_RENDER_SCALE"), "100"),
+          "DLAA: legacy configs load as native DLSS");
+    CHECK(cfg_int("XC3_SCENE_SHARPNESS") == 35 && cfg_int("XC3_WINDOW_SHARPNESS") == 35,
+          "sharpness: both filters inherit the legacy value");
+    cfg_set("XC3_RENDER_SCALE", "67");
+    cfg_set("XC3_SCENE_SHARPNESS", "70");
+    CHECK(cfg_save_to(path) && cfg_load(path) && EQ(cfg_get("XC3_UPSCALER"), "dlss") &&
+          EQ(cfg_value("XC3_RENDER_SCALE"), "67"), "DLAA: choosing a different scale migrates the old mode");
+    CHECK(cfg_int("XC3_SCENE_SHARPNESS") == 70 && cfg_int("XC3_WINDOW_SHARPNESS") == 35,
+          "sharpness: scene slider leaves the window filter's setting in place");
+
+    static const char ao_cfg[] = "[graphics]\nao = xegtao\nao_xegtao_quality = high\nao_xegtao_strength = 125\n";
+    plat_setenv("XC3_AO", NULL);
+    plat_setenv("XC3_AO_TSSAO_QUALITY", NULL);
+    plat_setenv("XC3_AO_TSSAO_STRENGTH", NULL);
+    plat_setenv("XC3_AO_XEGTAO_QUALITY", NULL);
+    plat_setenv("XC3_AO_XEGTAO_STRENGTH", NULL);
+    CHECK(plat_file_write(path, ao_cfg, sizeof ao_cfg - 1) && cfg_load(path), "load ambient occlusion config");
+    CHECK(EQ(cfg_value("XC3_AO"), "xegtao") && EQ(cfg_value("XC3_AO_XEGTAO_QUALITY"), "high") &&
+          cfg_int("XC3_AO_XEGTAO_STRENGTH") == 125, "AO: loads XeGTAO quality and strength");
+    cfg_set("XC3_AO", "tssao");
+    cfg_set("XC3_AO_TSSAO_QUALITY", "full");
+    cfg_set("XC3_AO_TSSAO_STRENGTH", "0");
+    cfg_set("XC3_AO", "xegtao");
+    cfg_set("XC3_AO_XEGTAO_QUALITY", "low");
+    CHECK(cfg_save_to(path) && cfg_load(path), "save and reload independent AO settings");
+    CHECK(EQ(cfg_value("XC3_AO_TSSAO_QUALITY"), "full") && cfg_int("XC3_AO_TSSAO_STRENGTH") == 0 &&
+          EQ(cfg_value("XC3_AO_XEGTAO_QUALITY"), "low") && cfg_int("XC3_AO_XEGTAO_STRENGTH") == 125,
+          "AO: changing methods, quality and strength preserves independent preferences");
+
     // cfg_set / cfg_save: only changed lines move, comments stay, a missing key goes under its section
     static const char before[] =
         "\xEF\xBB\xBF# my settings\r\n"

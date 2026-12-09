@@ -119,7 +119,7 @@ struct {
     uint32_t n_inst_exts, n_dev_exts;
     uint32_t gfx_queues, compute_queues;   // the extra queues the features ask for
     uint32_t last_mode, last_w, last_h;
-    int last_preset;
+    int last_preset, last_hdr;
     // frame generation, by frame id
     volatile uint64_t tagged[RING];        // id + 1 when the frame's depth and motion were tagged
     volatile uint64_t constants[RING];     // id + 1 when the frame's camera constants were set
@@ -525,7 +525,7 @@ extern "C" PFN_vkVoidFunction vk_sl_instance_proc(VkInstance inst, const char *n
 
 extern "C" int vk_sl_evaluate(VkCommandBuffer cb, uint64_t id, const VkSlImage *color, const VkSlImage *depth,
                               const VkSlImage *motion, const VkSlImage *out, const float jitter[2], float near_z,
-                              float fov_y, int reset, int dlaa) {
+                              float fov_y, int reset, int hdr) {
     if (!S.dlss) return 0;
     sl::FrameToken *ft = token(id);
     if (!ft) return 0;
@@ -533,37 +533,29 @@ extern "C" int vk_sl_evaluate(VkCommandBuffer cb, uint64_t id, const VkSlImage *
 
     sl::DLSSOptions o{};
     // The mode whose render share is nearest the one in use: DLAA 1, quality 2/3, balanced 0.58, performance 1/2,
-    // ultra performance 1/3. dlaa asks for 1:1, which the scene gives only when upscaler = dlaa at start
-    // (resolution.c scene_scale); after a switch to it while the game runs the scene stays at the game's half size,
-    // and DLAA's mode on that input upscaled it 2x under the wrong mode and name. The share decides there too.
+    // ultra performance 1/3. The native preset renders at the full size and selects DLAA here.
     float share = (float)color->w / (float)out->w;
-    if (dlaa && share <= 0.83f) {
-        static int logged;
-        if (!logged++)
-            rt_log("vk: DLAA asked, but the scene draws at %ux%u of %ux%u: it draws whole only with upscaler = dlaa "
-                   "at start (a restart)",
-                   color->w, color->h, out->w, out->h);
-    }
     o.mode = share > 0.83f ? sl::DLSSMode::eDLAA
              : share > 0.62f         ? sl::DLSSMode::eMaxQuality
              : share > 0.54f         ? sl::DLSSMode::eBalanced
              : share > 0.42f         ? sl::DLSSMode::eMaxPerformance
                                      : sl::DLSSMode::eUltraPerformance;
     o.outputWidth = out->w, o.outputHeight = out->h;
-    o.colorBuffersHDR = sl::Boolean::eFalse;   // tonemapped, gamma-encoded colour
-    o.useAutoExposure = sl::Boolean::eFalse;
+    o.colorBuffersHDR = hdr ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    o.useAutoExposure = hdr ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     int preset = dlss_preset();
     sl::DLSSPreset pr = (sl::DLSSPreset)preset;   // 0 is eDefault: NVIDIA's model per mode
     o.dlaaPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = o.ultraPerformancePreset =
         o.ultraQualityPreset = pr;
-    if ((uint32_t)o.mode != S.last_mode || out->w != S.last_w || out->h != S.last_h || preset != S.last_preset) {
+    if ((uint32_t)o.mode != S.last_mode || out->w != S.last_w || out->h != S.last_h || preset != S.last_preset ||
+        hdr != S.last_hdr) {
         sl::Result r = S.dlss_set_options(vp, o);
         if (r != sl::Result::eOk) {
             static int logged;
             if (!logged++) rt_log("vk: DLSS: options refused (%s)", result_name(r));
             return 0;
         }
-        S.last_mode = (uint32_t)o.mode, S.last_w = out->w, S.last_h = out->h, S.last_preset = preset;
+        S.last_mode = (uint32_t)o.mode, S.last_w = out->w, S.last_h = out->h, S.last_preset = preset, S.last_hdr = hdr;
         uint32_t m = (uint32_t)o.mode;
         rt_log("vk: DLSS (%s, model %c) upscales %ux%u to %ux%u", m < 7 ? dlss_mode_names[m] : "?",
                preset ? (char)('A' + preset - 1) : '-', color->w, color->h, out->w, out->h);
@@ -741,6 +733,7 @@ extern "C" void vk_sl_fg_present_end(uint64_t id) { marker(sl::PCLMarker::ePrese
 
 extern "C" int vk_sl_fg_active(void) { return S.fg && S.fg_on; }
 
+extern "C" int vk_sl_fg_max_multiplier(void) { return S.fg_max ? (int)S.fg_max + 1 : 0; }
 extern "C" int vk_sl_fg_factor(void) { return S.fg && S.fg_on ? (int)S.fg_gen + 1 : 1; }
 
 extern "C" uint64_t vk_sl_fg_shown(void) { return __atomic_load_n(&S.fg_shown, __ATOMIC_RELAXED); }
@@ -786,9 +779,9 @@ extern "C" PFN_vkVoidFunction vk_sl_proc(VkDevice dev, const char *name) { (void
 extern "C" PFN_vkVoidFunction vk_sl_instance_proc(VkInstance inst, const char *name) { (void)inst, (void)name; return NULL; }
 extern "C" int vk_sl_evaluate(VkCommandBuffer cb, uint64_t id, const VkSlImage *color, const VkSlImage *depth,
                               const VkSlImage *motion, const VkSlImage *out, const float jitter[2], float near_z,
-                              float fov_y, int reset, int dlaa) {
+                              float fov_y, int reset, int hdr) {
     (void)cb, (void)id, (void)color, (void)depth, (void)motion, (void)out, (void)jitter, (void)near_z, (void)fov_y,
-        (void)reset, (void)dlaa;
+        (void)reset, (void)hdr;
     return 0;
 }
 extern "C" int vk_sl_fg_inputs(VkCommandBuffer cb, uint64_t id, const VkSlImage *depth, const VkSlImage *motion,
@@ -805,6 +798,7 @@ extern "C" void vk_sl_fg_present(uint64_t id, uint32_t w, uint32_t h, VkFormat f
 }
 extern "C" void vk_sl_fg_present_end(uint64_t id) { (void)id; }
 extern "C" int vk_sl_fg_active(void) { return 0; }
+extern "C" int vk_sl_fg_max_multiplier(void) { return 0; }
 extern "C" int vk_sl_fg_factor(void) { return 1; }
 extern "C" uint64_t vk_sl_fg_shown(void) { return 0; }
 extern "C" void vk_sl_fg_release(VkDevice dev) { (void)dev; }

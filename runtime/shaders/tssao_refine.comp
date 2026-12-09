@@ -1,0 +1,52 @@
+#version 450
+// Adjust the game's TSSAO visibility, optionally reconstructing it at scene resolution along depth edges.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D ao_tex;
+layout(binding = 1) uniform sampler2D depth_tex;
+layout(binding = 3) uniform sampler2D material_tex;
+layout(binding = 4, rgba8) uniform writeonly image2D out_img;
+
+layout(push_constant) uniform P {
+    vec2 proj;
+    float strength;
+    int full_res;
+} pc;
+
+float linear_depth(vec2 uv) {
+    float d = textureLod(depth_tex, uv, 0.0).r;
+    float z = pc.proj.y / (d * 2.0 - 1.0 + pc.proj.x);
+    return z > 0.0 && z < 25000.0 ? z : 25000.0;
+}
+
+float upsample(ivec2 pixel) {
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(imageSize(out_img));
+    uint mask = uint(floor(textureLod(material_tex, uv, 0.0).a * 255.0 + 0.5));
+    if ((mask & 8u) != 0u || (mask & 7u) == 2u || (mask & 7u) == 5u) return 1.0;
+
+    ivec2 size = textureSize(ao_tex, 0);
+    vec2 pos = uv * vec2(size) - 0.5;
+    ivec2 base = ivec2(floor(pos));
+    vec2 t = fract(pos);
+    float z = linear_depth(uv);
+    float sum = 0.0, weights = 0.0;
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            ivec2 tap = clamp(base + ivec2(x, y), ivec2(0), size - 1);
+            float tap_z = linear_depth((vec2(tap) + 0.5) / vec2(size));
+            float edge = max(0.0, 1.0 - 32.0 * abs(tap_z - z) / max(z, 0.05));
+            float w = edge * edge * (x == 0 ? 1.0 - t.x : t.x) * (y == 0 ? 1.0 - t.y : t.y);
+            sum += w * texelFetch(ao_tex, tap, 0).r;
+            weights += w;
+        }
+    }
+    return weights > 1e-4 ? sum / weights : 1.0;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, imageSize(out_img)))) return;
+    float ao = pc.full_res != 0 ? upsample(pixel) : texelFetch(ao_tex, pixel, 0).r;
+    float visibility = clamp(1.0 - pc.strength * (1.0 - ao), 0.0, 1.0);
+    imageStore(out_img, pixel, vec4(visibility, 0.0, 0.0, 1.0));
+}

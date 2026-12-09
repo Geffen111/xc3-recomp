@@ -9,9 +9,9 @@
 #include "host.h"
 #include "layout.h"
 
-#define WAIT_HOOK 0xf30    // patch page offsets (patches-upd.txt, @call:f30, f40 and f50)
-#define START_HOOK 0xf40
-#define PUSH_HOOK 0xf50
+#define WAIT_HOOK 0xfa0    // patch page offsets (patches-upd.txt, @call:fa0, fb0 and fc0)
+#define START_HOOK 0xfb0
+#define PUSH_HOOK 0xfc0
 #define SLOTS 8
 #define FRAME (1.0f / 30.0f)   // the frame of the game's own 30 fps
 
