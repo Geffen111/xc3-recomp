@@ -192,6 +192,17 @@ change passes these, all run with `.venv`:
 | `tests\excl_mt.py` | the exclusive monitor helpers under contention and ABA, on several threads | no |
 | `tests\jumptables_check.py --exefs build\extracted\upd\exefs` | `recomp/jumptables.py` against a Unicorn oracle; must report 0 disagreements (its default `--exefs` is XCX's `v121`) | yes |
 
+Known failures with 2.2.1, so a change is judged against them rather than against a clean run:
+
+- `tests\excl_mt.py` (on master): the three ABA cases (32, 64 and 128 bits). The monitor helpers in `runtime\cpu.h`
+  compare values with a compare-and-swap, so a store exclusive cannot see another thread change the value and change
+  it back. The contention cases pass.
+- `tests\jumptables_check.py` (on master; the lifter is unchanged by the open PRs): 3 disagreements, one at main
+  `br 1fc1a0` and two at sdk `br 494c9c` and `br 494cf8`.
+- `--probe-loader` (7 failures: XCX's import tables and relocations), `--probe-services` (179: overrides of functions
+  XC3 does not import) and `--probe-nvn` (1: "4 op kinds were not recorded"), seen on master with eighteen open PRs
+  merged.
+
 Runtime probes, each a mode of `xc3.exe` (the list is at the top of `runtime/main.c`): `--probe-kernel`,
 `--probe-vkexec`, `--probe-nvn-tex` and `--probe-shader` cover most runtime changes. `--probe-vkexec` and
 `--probe-shader` read `build\upd\shaders\jobs.json`, the list of shaders met in play. Play once, then write the list
