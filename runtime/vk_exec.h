@@ -195,3 +195,5 @@ void vk_exec_op_xfer(VkExec *ex, uint32_t op, const void *payload);
 // when counting and none is active), and the open pass about to end (ends the active query).
 void vk_exec_oq_draw(VkExec *ex);
 void vk_exec_oq_pass_end(VkExec *ex);
+// vk_exec_draw.c: invalidate tracked 1x1 R16F auto-exposure history when clear_color overwrites an exposure target.
+void vk_exec_exp_cleared(VkImage img);
