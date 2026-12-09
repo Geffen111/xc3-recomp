@@ -1,0 +1,211 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "XC3 Recomp",
+  "repo": "jmars125/xc3-recomp",
+  "inputs": [
+    {
+      "id": "base",
+      "label": "Xenoblade Chronicles 3 base game (NSP or XCI), version 1.0.0",
+      "role": "game",
+      "formats": [
+        { "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys"] }
+      ]
+    },
+    {
+      "id": "update",
+      "label": "Update 2.2.1 (NSP)",
+      "role": "update",
+      "formats": [
+        { "type": "file", "extensions": ["nsp"] }
+      ]
+    },
+    {
+      "id": "dlc1",
+      "label": "Expansion Pass, Wave 1 (NSP)",
+      "role": "dlc",
+      "optional": true,
+      "formats": [
+        { "type": "file", "extensions": ["nsp"] }
+      ]
+    },
+    {
+      "id": "dlc2",
+      "label": "Expansion Pass, Wave 2 (NSP)",
+      "role": "dlc",
+      "optional": true,
+      "formats": [
+        { "type": "file", "extensions": ["nsp"] }
+      ]
+    },
+    {
+      "id": "dlc3",
+      "label": "Expansion Pass, Wave 3 (NSP)",
+      "role": "dlc",
+      "optional": true,
+      "formats": [
+        { "type": "file", "extensions": ["nsp"] }
+      ]
+    },
+    {
+      "id": "dlc4",
+      "label": "Expansion Pass, Wave 4: Future Redeemed (NSP)",
+      "role": "dlc",
+      "optional": true,
+      "formats": [
+        { "type": "file", "extensions": ["nsp"] }
+      ]
+    },
+    {
+      "id": "keys",
+      "label": "Nintendo Switch prod.keys",
+      "role": "key",
+      "shared": "switch.prod-keys"
+    }
+  ],
+  "prepare": {
+    "program": ["python/python.exe", "AppRun"],
+    "args": [
+      "-m", "installer",
+      "--base={input:base}",
+      "--update={input:update}",
+      "--dlc={input:dlc1}",
+      "--dlc={input:dlc2}",
+      "--dlc={input:dlc3}",
+      "--dlc={input:dlc4}",
+      "--keys={input:keys}",
+      "--default-lang=system",
+      "--dest={install}/game",
+      "--progress-lines"
+    ],
+    "label": "Building the game from your files"
+  },
+  "start": {
+    "program": ["game/xc3.exe", "game/xc3"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{install}/game/xc3.ini" }]
+    }
+  ],
+  "saves": ["{install}/game/profile"],
+  "folders": {
+    "saves": [{ "path": "{install}/game/profile" }],
+    "logs": [{ "path": "{install}/game/logs" }]
+  },
+  "settings": [
+    {
+      "id": "window",
+      "label": "Window",
+      "help": "Game default is windowed, and fullscreen on a Steam Deck. Fullscreen fills the screen without borders (F11 switches in the game).",
+      "choices": [
+        { "label": "Game default", "set": { "display/fullscreen": "" } },
+        { "label": "Windowed", "set": { "display/fullscreen": "0" } },
+        { "label": "Fullscreen", "set": { "display/fullscreen": "1" } }
+      ],
+      "defaults": { "display/fullscreen": "" }
+    },
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "help": "The size the game draws in and the size of its window. Game default is 1080p, and 720p on a Steam Deck. Above 1080p needs more memory and a faster graphics card.",
+      "choices": [
+        { "label": "Game default", "set": { "display/output_res": "", "display/window_size": "" } },
+        { "label": "720p", "set": { "display/output_res": "1280x720", "display/window_size": "1280x720" } },
+        { "label": "1080p", "set": { "display/output_res": "1920x1080", "display/window_size": "1920x1080" } },
+        { "label": "1440p", "set": { "display/output_res": "2560x1440", "display/window_size": "2560x1440" } },
+        { "label": "4K", "set": { "display/output_res": "3840x2160", "display/window_size": "3840x2160" } }
+      ],
+      "defaults": { "display/output_res": "", "display/window_size": "" }
+    },
+    {
+      "id": "frame_rate",
+      "label": "Frame rate limit",
+      "help": "Game default is 60, and 30 on a Steam Deck. The game keeps its speed right at every rate. Display follows your monitor's refresh rate.",
+      "choices": [
+        { "label": "Game default", "set": { "frame rate/fps_limit": "" } },
+        { "label": "30", "set": { "frame rate/fps_limit": "30" } },
+        { "label": "60", "set": { "frame rate/fps_limit": "60" } },
+        { "label": "120", "set": { "frame rate/fps_limit": "120" } },
+        { "label": "144", "set": { "frame rate/fps_limit": "144" } },
+        { "label": "240", "set": { "frame rate/fps_limit": "240" } },
+        { "label": "Display", "set": { "frame rate/fps_limit": "display" } }
+      ],
+      "defaults": { "frame rate/fps_limit": "" }
+    },
+    {
+      "id": "upscaler",
+      "label": "Upscaling",
+      "help": "FSR 1 is the game's default. FSR 3 works on any graphics card. DLSS and DLAA need an NVIDIA RTX card and fall back to FSR 3 without one. A change to DLSS or DLAA takes a restart.",
+      "choices": [
+        { "label": "Bilinear", "set": { "display/upscaler": "bilinear" } },
+        { "label": "FSR 1", "set": { "display/upscaler": "fsr" } },
+        { "label": "FSR 3", "set": { "display/upscaler": "fsr3" } },
+        { "label": "DLSS", "set": { "display/upscaler": "dlss" } },
+        { "label": "DLAA", "set": { "display/upscaler": "dlaa" } }
+      ],
+      "defaults": { "display/upscaler": "fsr" }
+    },
+    {
+      "id": "frame_generation",
+      "label": "Frame generation",
+      "help": "Adds a generated frame between two drawn ones. It needs FSR 3, DLSS or DLAA above, and a restart. DLSS frame generation needs an RTX 40 or 50 card.",
+      "choices": [
+        { "label": "Off", "set": { "display/frame_gen": "off" } },
+        { "label": "FSR 3", "set": { "display/frame_gen": "fsr" } },
+        { "label": "DLSS", "set": { "display/frame_gen": "dlss" } }
+      ],
+      "defaults": { "display/frame_gen": "off" }
+    },
+    {
+      "id": "vrr",
+      "label": "Variable refresh rate",
+      "help": "Shows each frame when it is ready, for G-SYNC and FreeSync screens. It needs VRR switched on in the graphics driver.",
+      "choices": [
+        { "label": "Off", "set": { "display/vrr": "0" } },
+        { "label": "On", "set": { "display/vrr": "1" } }
+      ],
+      "defaults": { "display/vrr": "0" }
+    },
+    {
+      "id": "overlay",
+      "label": "Performance overlay",
+      "help": "The frame rate in the top right corner of the game (F10 cycles it in the game).",
+      "choices": [
+        { "label": "Off", "set": { "display/perf_overlay": "off" } },
+        { "label": "Frame rate", "set": { "display/perf_overlay": "fps" } },
+        { "label": "Full", "set": { "display/perf_overlay": "full" } }
+      ],
+      "defaults": { "display/perf_overlay": "off" }
+    },
+    {
+      "id": "language",
+      "label": "Game language",
+      "help": "Automatic follows your system language. Korean and Chinese need the Switch fonts in game/shared-fonts, or the game stops at its first text. Without a language pack, Russian plays in English and Brazilian Portuguese in Spanish. Takes a restart.",
+      "choices": [
+        { "label": "Automatic", "set": { "language/lang": "" } },
+        { "label": "English (US)", "set": { "language/lang": "en-US" } },
+        { "label": "English (UK)", "set": { "language/lang": "en-GB" } },
+        { "label": "Japanese", "set": { "language/lang": "ja" } },
+        { "label": "French", "set": { "language/lang": "fr" } },
+        { "label": "French (Canada)", "set": { "language/lang": "fr-CA" } },
+        { "label": "German", "set": { "language/lang": "de" } },
+        { "label": "Italian", "set": { "language/lang": "it" } },
+        { "label": "Spanish", "set": { "language/lang": "es" } },
+        { "label": "Spanish (Latin America)", "set": { "language/lang": "es-419" } },
+        { "label": "Korean (needs Switch fonts)", "set": { "language/lang": "ko" } },
+        { "label": "Chinese, Simplified (needs Switch fonts)", "set": { "language/lang": "zh-Hans" } },
+        { "label": "Chinese, Traditional (needs Switch fonts)", "set": { "language/lang": "zh-Hant" } },
+        { "label": "Russian (needs a language pack)", "set": { "language/lang": "ru" } },
+        { "label": "Brazilian Portuguese (needs a language pack)", "set": { "language/lang": "pt-BR" } }
+      ],
+      "defaults": { "language/lang": "" }
+    }
+  ],
+  "actions": [
+    { "id": "saves", "label": "Saves", "help": "Your saves and the game's profile.", "open": "saves" },
+    { "id": "logs", "label": "Logs", "help": "xc3.log of the last runs, for a bug report.", "open": "logs" }
+  ]
+}

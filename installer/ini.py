@@ -14,6 +14,9 @@ LANGUAGES = ('ja', 'en-US', 'en-GB', 'fr', 'fr-CA', 'de', 'it', 'es', 'es-419', 
              'zh-CN', 'zh-TW', 'zh-Hans', 'zh-Hant')
 # Their text falls back to the Switch shared fonts (runtime/ov_system.c), which the installer does not extract.
 NEED_SHARED_FONTS = ('ko', 'zh-CN', 'zh-TW', 'zh-Hans', 'zh-Hant')
+# --default-lang system: no `lang` line is written, so the game follows the system locale (runtime/ov_system.c
+# ov_language), and a language set later in xc3.ini (by the player or a launcher) survives every run of the setup.
+SYSTEM = 'system'
 
 ACTIVE = re.compile(r'^(\s*)(?:xc3_)?lang(\s*=\s*)(.*?)(\s*)$', re.IGNORECASE)
 COMMENTED = re.compile(r'^\s*[#;]\s*(?:xc3_)?lang\s*=.*$', re.IGNORECASE)
@@ -52,7 +55,8 @@ def get_language(text):
 
 
 def write(dest, lang, example=None):
-    """Write dest/xc3.ini with lang; an existing file keeps its other lines. Returns the path."""
+    """Write dest/xc3.ini with lang; an existing file keeps its other lines, and all of them with SYSTEM. Returns
+    the path."""
     path = Path(dest) / 'xc3.ini'
     if path.is_file():
         text = path.read_text(encoding='utf-8-sig')
@@ -60,7 +64,7 @@ def write(dest, lang, example=None):
         text = Path(example).read_text(encoding='utf-8')
     else:
         text = ''
-    new = set_language(text, lang)
+    new = text if lang == SYSTEM else set_language(text, lang)
     if path.is_file() and new == text:
         return path
     tmp = path.with_name('xc3.ini.tmp')
