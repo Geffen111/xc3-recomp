@@ -78,6 +78,8 @@ struct RtThread {
     // virtual core
     int cur_core;              // core held while running guest code, -1 while blocked
     uint64_t cseq;
+    uint64_t cwait_since;      // as a core waiter: monotonic ns when the wait began (holding G)
+    uint64_t rr_until;         // as an owner: protected burst until ns after RR / starvation grant (holding G)
     RtThread *cnext;
     uint8_t *tlr, *tls;
     jmp_buf exit_jmp;          // the thread start; ExitThread longjmps to it
@@ -254,18 +256,8 @@ static void wake_sync_waiters(void) {
 }
 
 // SleepConditionVariableSRW counts milliseconds: round up (late is legal, early is not) and re-check the deadline
-// against the performance counter, because the wait may also end early.
-static uint32_t block_inner(RtThread *t, int kind, int64_t ns) {
-    t->wkind = kind;
-    t->woke = 0;
-    t->wseq = ++g_wseq;
-    t->next = g_wait;
-    g_wait = t;
-    if (ns == 0) {
-        wait_unlink(t);
-        t->wkind = W_NONE;
-        return R_TIMEOUT;
-    }
+// against the performance counter, because the wait may also end early. Assumes t is already linked into g_wait.
+static uint32_t block_wait(RtThread *t, int64_t ns) {
     uint64_t now = kern_now_ns();
     int forever = ns < 0 || (uint64_t)ns > UINT64_MAX - now;
     uint64_t deadline = forever ? 0 : now + (uint64_t)ns;
@@ -382,16 +374,21 @@ static void ap_init(void) {
            (unsigned long long)(g_gen_hi ? g_gen_hi - plat_exe_base() : 0));
 }
 
-// Horizon's priority inheritance: o counts at the priority of the best thread blocked on a guest mutex it owns (the
-// owner is read from the mutex word, so it follows hand-offs). Holding G.
-static int eff_prio(const RtThread *o) {
+// Horizon's priority inheritance: o counts at the priority of the best thread blocked on a guest mutex it owns
+// (transitively, bounded against cycles; the owner is read from the mutex word, so it follows hand-offs). Holding G.
+static int eff_prio_depth(const RtThread *o, int depth) {
     int p = o->prio;
-    for (const RtThread *w = g_wait; w; w = w->next)
-        if (w->wkind == W_LOCK && w->prio < p && w->waddr &&
-            (__atomic_load_n((const uint32_t *)(uintptr_t)w->waddr, __ATOMIC_RELAXED) & ~WAITERS_BIT) == o->handle)
-            p = w->prio;
+    if (depth <= 0) return p;
+    for (const RtThread *w = g_wait; w; w = w->next) {
+        if (w->wkind != W_LOCK || !w->waddr) continue;
+        if ((__atomic_load_n((const uint32_t *)(uintptr_t)w->waddr, __ATOMIC_RELAXED) & ~WAITERS_BIT) != o->handle)
+            continue;
+        int wp = eff_prio_depth(w, depth - 1);
+        if (wp < p) p = wp;
+    }
     return p;
 }
+static int eff_prio(const RtThread *o) { return eff_prio_depth(o, 8); }
 
 // The priority the virtual cores go by: raw with XC3_ASYNC_PREEMPT=0, as before.
 static int prio_of(const RtThread *t) { return g_ap > 0 ? eff_prio(t) : t->prio; }
@@ -793,28 +790,48 @@ static void core_count(void) {
     if (n > g_held_max) g_held_max = n;
 }
 
+#define CORE_RR_NS       10000000ull   // 10 ms: Horizon equal-priority round-robin quantum
+#define CORE_STARVE_NS   50000000ull   // 50 ms: break user-space spinlock priority inversion (e.g. ldxrb/stxrb)
+#define CORE_RR_SLICE_NS  2000000ull   //  2 ms: protected burst after an RR / starvation handoff
+
 static struct DgRel g_dg_rel;   // XC3_CORE_DIAG: the owner core_put is releasing, for core_grant
+static void core_kick(void);
+
+static int core_waiter_beats(const RtThread *w, int wp, const RtThread *o, int op, uint64_t now) {
+    if (o->rr_until && now < o->rr_until) return 0;
+    if (wp < op) return 1;
+    if (g_ap <= 0 || !w->cwait_since || now <= w->cwait_since) return 0;
+    uint64_t waited = now - w->cwait_since;
+    if (wp == op) return waited >= CORE_RR_NS;
+    return waited >= CORE_STARVE_NS;
+}
 
 static void core_grant(int c) {
+    uint64_t now = kern_now_ns();
     RtThread *b = NULL, **bp = NULL;
-    int bpri = 0;
+    int bpri = 0, bstarve = 0;
     for (RtThread **p = &g_core_wait; *p; p = &(*p)->cnext) {
         if (!core_allowed(*p, c)) continue;
         int pr = prio_of(*p);
-        if (!b || pr < bpri || (pr == bpri && (*p)->cseq < b->cseq)) {
+        int st = g_ap > 0 && (*p)->cwait_since && now > (*p)->cwait_since && now - (*p)->cwait_since >= CORE_STARVE_NS;
+        if (!b || st > bstarve || (st == bstarve && (pr < bpri || (pr == bpri && (*p)->cseq < b->cseq)))) {
             b = *p;
             bp = p;
             bpri = pr;
+            bstarve = st;
         }
     }
     if (!b) return;
     *bp = b->cnext;
     b->cnext = NULL;
+    int protected = g_ap > 0 && b->cwait_since && now > b->cwait_since && now - b->cwait_since >= CORE_RR_NS;
+    b->cwait_since = 0;
+    b->rr_until = protected ? now + CORE_RR_SLICE_NS : 0;
     b->cur_core = c;
     g_core_owner[c] = b;
     core_count();
     if (g_diag > 0) b->dg_rel = g_dg_rel;
-    if (rt_trace & RT_TRACE_SCHED) b->grant_at = kern_now_ns();
+    if (rt_trace & RT_TRACE_SCHED) b->grant_at = now;
     plat_cond_signal(&b->cv);
 }
 
@@ -837,40 +854,54 @@ static void core_put(RtThread *t) {
     }
     t->cur_core = -1;
     t->preempt = 0;
+    t->rr_until = 0;
     g_core_owner[c] = NULL;
     core_grant(c);
+    if (g_core_wait) core_kick();
 }
 
-// Whether a waiter better than t may run on core c.
+// Whether a waiter better than t (or due for RR / starvation rotation) may run on core c.
 static int core_better_waiter(const RtThread *t, int c) {
+    uint64_t now = kern_now_ns();
+    if (t->rr_until && now < t->rr_until) return 0;
     int tp = prio_of(t);
     for (const RtThread *w = g_core_wait; w; w = w->cnext)
-        if (core_allowed(w, c) && prio_of(w) < tp) return 1;
+        if (core_allowed(w, c) && core_waiter_beats(w, prio_of(w), t, tp, now)) return 1;
     return 0;
 }
 
-// Asks holders to give their cores up, one holder per waiter: waiters best first, each claims the worst holder worse
-// than itself on a core it may run on that no better waiter claimed (a request already pending is reused). Asking
-// every worse holder made several drop their cores for one waiter; the spare cores went to worse waiters, which asked
-// again.
+// Asks holders to give their cores up, one holder per waiter: waiters best first (starved waiters first, then priority),
+// each claims the worst holder it may displace on an allowed core not yet claimed. Sleeping waiters that gain a new
+// preemption target are signalled so they wake from core_take and issue ap_try().
 static void core_kick(void) {
-    RtThread *w[64];
-    int wp[64], op[NCORE], n = 0, claimed = 0;
+    if (!g_core_wait) return;
+    uint64_t now = kern_now_ns();
+    RtThread *w[64], *prev[64];
+    int wp[64], wst[64], op[NCORE], n = 0, claimed = 0;
     for (int i = 0; i < NCORE; i++) op[i] = g_core_owner[i] ? prio_of(g_core_owner[i]) : 0;
     for (RtThread *p = g_core_wait; p && n < 64; p = p->cnext) {
         int i = n++, pp = prio_of(p);
-        for (; i > 0 && (wp[i - 1] > pp || (wp[i - 1] == pp && w[i - 1]->cseq > p->cseq)); i--) {
+        int st = g_ap > 0 && p->cwait_since && now > p->cwait_since && now - p->cwait_since >= CORE_STARVE_NS;
+        for (; i > 0 && (wst[i - 1] < st ||
+                         (wst[i - 1] == st && (wp[i - 1] > pp || (wp[i - 1] == pp && w[i - 1]->cseq > p->cseq))));
+             i--) {
             w[i] = w[i - 1];
+            prev[i] = prev[i - 1];
             wp[i] = wp[i - 1];
+            wst[i] = wst[i - 1];
         }
         w[i] = p;
+        prev[i] = p->target;
         wp[i] = pp;
+        wst[i] = st;
+        p->target = NULL;
     }
     for (int k = 0; k < n && claimed != (1 << NCORE) - 1; k++) {
         int v = -1;
         for (int i = 0; i < NCORE; i++) {
             RtThread *o = g_core_owner[i];
-            if ((claimed >> i & 1) || !core_allowed(w[k], i) || !o || op[i] <= wp[k]) continue;
+            if ((claimed >> i & 1) || !core_allowed(w[k], i) || !o || !core_waiter_beats(w[k], wp[k], o, op[i], now))
+                continue;
             RtThread *b = v < 0 ? NULL : g_core_owner[v];
             if (!b || op[i] > op[v] || (op[i] == op[v] && o->preempt && !b->preempt)) v = i;
         }
@@ -878,18 +909,49 @@ static void core_kick(void) {
         claimed |= 1 << v;
         RtThread *o = g_core_owner[v];
         w[k]->target = o;
-        if (o->preempt) continue;
-        if (rt_trace & RT_TRACE_SCHED) {
-            o->pre_since = kern_now_ns();
-            g_pre_req++;
+        if (wp[k] > op[v]) {
+            static unsigned starve_log;
+            if (starve_log++ < 20)
+                rt_log("kernel: rotating core %d from %#x (p%d) to starved waiter %#x (p%d, waited %.1f ms)", v,
+                       o->handle, op[v], w[k]->handle, wp[k], (now - w[k]->cwait_since) / 1e6);
         }
-        if (g_diag > 0) {
-            o->dg_kick = kern_now_ns();
-            o->dg_host_kick = dg_in_host(o);
-            o->dg_host_end = 0;
+        if (!o->preempt) {
+            if (rt_trace & RT_TRACE_SCHED) {
+                o->pre_since = now;
+                g_pre_req++;
+            }
+            if (g_diag > 0) {
+                o->dg_kick = now;
+                o->dg_host_kick = dg_in_host(o);
+                o->dg_host_end = 0;
+            }
+            __atomic_store_n(&o->preempt, 1, __ATOMIC_RELEASE);
         }
-        __atomic_store_n(&o->preempt, 1, __ATOMIC_RELEASE);
+        if (w[k] != tcur && prev[k] != o) plat_cond_signal(&w[k]->cv);
     }
+}
+
+static uint32_t core_next_wait_ms(const RtThread *t, uint64_t now) {
+    if (g_ap <= 0 || !t->cwait_since) return 0;
+    int wp = prio_of(t);
+    uint64_t best = UINT64_MAX;
+    for (int i = 0; i < NCORE; i++) {
+        const RtThread *o = g_core_owner[i];
+        if (!o || !core_allowed(t, i)) continue;
+        uint64_t due;
+        if (o->rr_until && now < o->rr_until) due = o->rr_until;
+        else {
+            int op = prio_of(o);
+            if (wp < op) due = now + 1000000ull;
+            else if (wp == op) due = t->cwait_since + CORE_RR_NS;
+            else due = t->cwait_since + CORE_STARVE_NS;
+        }
+        if (due < best) best = due;
+    }
+    if (best == UINT64_MAX) return 0;
+    if (best <= now) return 1;
+    uint64_t ms = (best - now + 999999ull) / 1000000ull;
+    return ms > 100 ? 100 : (uint32_t)ms;
 }
 
 static void core_take(RtThread *t) {
@@ -905,6 +967,7 @@ static void core_take(RtThread *t) {
         if (core_allowed(t, i) && !g_core_owner[i]) c = i;
     if (c >= 0) {
         t->cur_core = c;
+        t->cwait_since = 0;
         g_core_owner[c] = t;
         core_count();
         acct(t, S_RUN);
@@ -912,11 +975,12 @@ static void core_take(RtThread *t) {
     }
     acct(t, S_CORE);
     t->cseq = ++g_wseq;
+    t->cwait_since = kern_now_ns();
     t->cnext = g_core_wait;
     g_core_wait = t;
     t->target = NULL;
     if (g_diag > 0) {
-        t->dg_since = kern_now_ns();
+        t->dg_since = t->cwait_since;
         memset(&t->dg_rel, 0, sizeof t->dg_rel);
     }
     core_kick();
@@ -930,10 +994,12 @@ static void core_take(RtThread *t) {
     }
     int sampled = 0;
     while (t->cur_core < 0) {
+        if (g_ap > 0 && (!t->target || t->target->cur_core < 0 || !t->target->preempt)) core_kick();
         uint32_t ms = 0;   // 0: until signalled
         if (g_ap_int && ap_try(t) != AP_NONE) ms = 1;   // the owner keeps its core: again in a millisecond
+        else ms = core_next_wait_ms(t, kern_now_ns());
         int sample = g_diag > 0 && !sampled && (t->dg_cls == DG_GAME || t->dg_cls == DG_HOST);
-        if (sample && !ms) ms = 2;
+        if (sample && (!ms || ms > 2)) ms = 2;
         if (ms) plat_cond_wait_ms(&t->cv, &G, ms);
         else plat_cond_wait(&t->cv, &G);
         if (sample && t->cur_core < 0 && kern_now_ns() - t->dg_since >= 2000000) {
@@ -950,16 +1016,24 @@ static void core_take(RtThread *t) {
         t->grant_at = 0;
     }
     t->target = NULL;
+    t->cwait_since = 0;
     acct(t, S_RUN);
 }
 
 static uint32_t block(RtThread *t, int kind, int64_t ns) {
     t->waker = 0;
-    if (ns == 0) return block_inner(t, kind, ns);
+    if (ns == 0) return R_TIMEOUT;
+    // Link into g_wait before releasing the core so priority inheritance (eff_prio) is visible to core_grant / core_kick.
+    t->wkind = kind;
+    t->woke = 0;
+    t->wseq = ++g_wseq;
+    t->next = g_wait;
+    g_wait = t;
     core_put(t);
+    if (kind == W_LOCK && g_core_wait) core_kick();
     acct(t, st_of(kind));
     t->nblk++;
-    uint32_t r = block_inner(t, kind, ns);
+    uint32_t r = block_wait(t, ns);
     core_take(t);
     return r;
 }
@@ -1414,6 +1488,7 @@ static void lock_acquire_for(RtThread *t, uint64_t addr, uint32_t tag) {
     t->waddr = addr;
     t->wtag = tag;
     t->wseq = ++g_wseq;
+    if (g_core_wait) core_kick();
 }
 
 // ---- threads
@@ -1777,7 +1852,10 @@ int kern_svc(Cpu *c, uint32_t imm) {
         }
         lock();
         RtThread *t = h_get((uint32_t)x[0], O_THREAD);
-        if (t) t->prio = (int)x[1];
+        if (t) {
+            t->prio = (int)x[1];
+            if (g_core_wait) core_kick();
+        }
         x[0] = t ? R_OK : R_BAD_HANDLE;
         unlock();
         return 1;
@@ -1804,6 +1882,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
             if (t == tcur && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) {   // move off a forbidden core
                 core_put(t);
                 core_take(t);
+            } else if (g_core_wait) {
+                core_kick();
             }
         }
         x[0] = t ? R_OK : R_BAD_HANDLE;
