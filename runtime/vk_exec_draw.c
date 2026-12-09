@@ -1139,11 +1139,170 @@ static uint32_t feedback_scan(VkExec *ex, const GfxShader *fs) {
     return m;
 }
 
+// Attachment slots of the open pass that a storage image of fs covers. The sand footprint decal loads the G-buffer
+// normal target it draws into through an R32UI storage image (SULD; vk_exec_draw.c storage_view_format) after the
+// pass's earlier draws wrote it. The feedback layout does not cover storage access, so such a draw gets the full
+// barrier of a pass restart instead: without it the load read what the colour cache had not written back yet on RADV,
+// and the decal wrote that over its quad, a square under every footprint in sand (issue 108; NVIDIA reads through L2).
+static uint32_t storage_attached(VkExec *ex, const GfxShader *fs) {
+    const GfxShaderRes *res;
+    int n = gfx_shader_resources(fs, GFX_RES_IMG, &res);
+    uint32_t m = 0;
+    int locked = 0;
+    for (int r = 0; r < n; r++)
+        for (int k = 0; k < (res[r].count ? res[r].count : 1); k++) {
+            int slot = res[r].slot + k;
+            uint64_t h = slot >= 0 && slot < 32 ? ex->img[NVN_STAGE_FS][slot] : 0;
+            if (!h) continue;
+            if (!locked) vk_texture_lock(), locked = 1;
+            SubRange sr = sampled_sub(h);
+            m |= attached_as(ex, &sr);
+        }
+    if (locked) vk_texture_unlock();
+    return m;
+}
+
+// XC3_STORAGE_COPY=1, a test for issue 108 (sand footprint squares on RADV only, with every sync and compression switch
+// tried): a draw that loads one of its pass's attachments through a storage image loads a copy of it instead, made
+// with the pass closed. If the squares go, RADV mishandles a storage load of an image bound as a colour attachment; if
+// they stay, the decal's inputs are wrong in another way. Copy images are kept per size and format; 2D, level 0, layer 0.
+typedef struct {
+    VkImage img;         // the copy
+    VmaAllocation alloc;
+    VkFormat fmt, vfmt;  // the copy's format; its view's
+    VkImageView view;
+    uint32_t w, h;
+} ScSlot;
+static struct {
+    VkImage src;        // the image whose storage descriptors take the copy in this draw
+    VkImageView view;   // the copy's view for them
+    ScSlot slot[4];     // one per size and format met, the oldest replaced
+    unsigned next;
+    uint64_t copies;
+} SC;
+
+static int storage_copy_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("XC3_STORAGE_COPY");
+        on = e && *e && strcmp(e, "0");
+        if (on) rt_log("vk_exec: storage loads of a pass's own attachments read a copy (XC3_STORAGE_COPY)");
+    }
+    return on;
+}
+
+// img into a copy image of its size and format (made when new) and the view the storage descriptor takes. Outside a pass;
+// the game's images sit in GENERAL there.
+static int storage_copy(VkExec *ex, const VkTexImage *img, VkFormat vfmt) {
+    VkCtx *c = vk_ctx();
+    if (img->type != VK_IMAGE_TYPE_2D || img->aspect != VK_IMAGE_ASPECT_COLOR_BIT || img->samples > 1) return 0;
+    ScSlot *sl = NULL;
+    for (int i = 0; i < 4 && !sl; i++)
+        if (SC.slot[i].img && SC.slot[i].w == img->width && SC.slot[i].h == img->height &&
+            SC.slot[i].fmt == img->format && SC.slot[i].vfmt == vfmt)
+            sl = &SC.slot[i];
+    if (!sl) {
+        sl = &SC.slot[SC.next++ % 4];
+        if (sl->img) {
+            vk_queue_lock();
+            vkDeviceWaitIdle(c->device);
+            vk_queue_unlock();
+            vkDestroyImageView(c->device, sl->view, NULL);
+            vmaDestroyImage(c->vma, sl->img, sl->alloc);
+            sl->img = VK_NULL_HANDLE;
+        }
+        VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+                                .imageType = VK_IMAGE_TYPE_2D, .format = img->format,
+                                .extent = {img->width, img->height, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        VmaAllocationCreateInfo ia = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        if (vmaCreateImage(c->vma, &ii, &ia, &sl->img, &sl->alloc, NULL) != VK_SUCCESS) return sl->img = VK_NULL_HANDLE, 0;
+        VkImageViewUsageCreateInfo use = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                                          .usage = VK_IMAGE_USAGE_STORAGE_BIT};
+        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &use, .image = sl->img,
+                                    .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = vfmt,
+                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        if (vkCreateImageView(c->device, &vi, NULL, &sl->view) != VK_SUCCESS) {
+            vmaDestroyImage(c->vma, sl->img, sl->alloc);
+            return sl->img = VK_NULL_HANDLE, 0;
+        }
+        sl->w = img->width, sl->h = img->height, sl->fmt = img->format, sl->vfmt = vfmt;
+        rt_log("vk_exec: storage copy image %ux%u format %d, view format %d", sl->w, sl->h, (int)sl->fmt, (int)vfmt);
+    }
+    SC.view = sl->view;
+    const VkImageLayout G = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageMemoryBarrier2 b[2] = {
+        {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT, .oldLayout = G, .newLayout = G,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = img->image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}},
+        {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = G,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = sl->img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 2,
+                          .pImageMemoryBarriers = b};
+    vkCmdPipelineBarrier2(ex->cb, &d);
+    VkImageCopy cp = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {sl->w, sl->h, 1}};
+    vkCmdCopyImage(ex->cb, img->image, G, sl->img, G, 1, &cp);
+    b[0] = (VkImageMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                   .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                   .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                   .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                   .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT, .oldLayout = G, .newLayout = G,
+                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                   .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = sl->img,
+                                   .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    b[1] = b[0];
+    b[1].srcAccessMask = 0, b[1].dstAccessMask = 0, b[1].image = img->image;   // the pass's writes wait for the read
+    vkCmdPipelineBarrier2(ex->cb, &d);
+    if (!SC.copies++ || SC.copies % 3600 == 0)
+        rt_log("vk_exec: storage copy: %llu draws so far read a copy", (unsigned long long)SC.copies);
+    return 1;
+}
+
+// For XC3_STORAGE_COPY: the first storage image of fs that is one of the open pass's attachments goes into the copy.
+static void storage_copy_prepare(VkExec *ex, const GfxShader *fs) {
+    const GfxShaderRes *res;
+    int n = gfx_shader_resources(fs, GFX_RES_IMG, &res);
+    for (int r = 0; r < n; r++) {
+        uint64_t h = res[r].slot >= 0 && res[r].slot < 32 ? ex->img[NVN_STAGE_FS][res[r].slot] : 0;
+        if (!h) continue;
+        vk_texture_lock();
+        SubRange sr = sampled_sub(h);
+        int att = attached_as(ex, &sr) != 0;
+        view_t v;
+        int hv;
+        const VkTexImage *img = att ? vk_texture_by_id_locked((int)(h & 0xfffff), &v, &hv) : NULL;
+        VkTexImage copy;
+        if (img) copy = *img;
+        vk_texture_unlock();
+        if (!img) continue;
+        vk_exec_pass_end(ex);
+        if (storage_copy(ex, &copy, storage_view_format(&copy, res[r].format))) SC.src = copy.image;
+        ex->dirty |= VK_EXEC_DIRTY_VIEWPORT | VK_EXEC_DIRTY_SCISSOR;
+        vk_exec_pass_begin(ex);
+        return;
+    }
+}
+
 // Before the pipeline lookup of a draw with fragment shader fs: learns and restarts as the mode says. Returns the
 // sampled attachments in the feedback layout (the pipeline's feedback flag and feedback_barrier).
 static uint32_t feedback_prepare(VkExec *ex, const GfxShader *fs) {
+    SC.src = VK_NULL_HANDLE;
+    if (fs && ex->in_pass && storage_copy_on()) storage_copy_prepare(ex, fs);
     int mode = vk_ctx()->feedback;
     if (mode == VK_FEEDBACK_OFF || !fs || !ex->in_pass) return 0;
+    if (ex->fb_dirty && (storage_attached(ex, fs) & ex->fb_dirty)) {
+        vk_exec_pass_end(ex);
+        vk_exec_pass_begin(ex);   // the full barrier makes the pass's writes visible to the storage load
+        vk_exec_frame.fb_restarts++;
+    }
     uint32_t m = feedback_scan(ex, fs);
     uint32_t d = m & ex->fb_dirty;
     if (d) vk_exec_frame.fb_draws++;
@@ -1248,6 +1407,7 @@ static void tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int sto
         int hv;
         const VkTexImage *img = vk_texture_by_id_locked((int)(h & 0xfffff), &v, &hv);
         if (img) view = get_view(ex, img, &v, hv, r->type, storage, r->format), *image = img->image;
+        if (img && storage && SC.src && img->image == SC.src) view = SC.view;   // XC3_STORAGE_COPY
         if (img && storage) vk_texture_storage_bound_locked(img);
         if (img && !storage && ex->nfbl && in_fbl(ex, img->image)) layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         if (!storage && !separate) {
