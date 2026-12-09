@@ -3122,23 +3122,56 @@ void vk_pipeline_save(void) {
     }
     size_t size = 0;
     void *data = NULL;
+    // The data is the whole cache (100 MB and more after some play), so the file is written only when it differs from
+    // the last one written: pipelines a session creates from entries the cache already holds leave it as it was.
+    static size_t last_size;
+    static uint64_t last_hash;
     if (vkGetPipelineCacheData(P.device, P.cache, &size, NULL) == VK_SUCCESS && size && (data = malloc(size)) &&
         vkGetPipelineCacheData(P.device, P.cache, &size, data) == VK_SUCCESS) {
-        if (!plat_file_write_atomic(P.cache_path, data, size)) rt_log("vk_pipeline: cannot write %s", P.cache_path);
+        uint64_t h = 0xcbf29ce484222325ull;   // FNV-1a over 8-byte words, then the tail
+        const uint8_t *b = data;
+        size_t i = 0;
+        for (; i + 8 <= size; i += 8) {
+            uint64_t w;
+            memcpy(&w, b + i, 8);
+            h = (h ^ w) * 0x100000001b3ull;
+        }
+        for (; i < size; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+        if (size == last_size && h == last_hash) {
+            // unchanged since the last write
+        } else if (plat_file_write_atomic(P.cache_path, data, size)) {
+            last_size = size, last_hash = h;
+            rt_log("vk_pipeline: pipeline cache saved (%.1f MB)", size / 1048576.0);
+        } else {
+            rt_log("vk_pipeline: cannot write %s", P.cache_path);
+        }
     }
     free(data);
     plat_mutex_unlock(&save_lock);
 }
 
-// The game never shuts the device down (boot.c and the window end the process), so the cache is saved while it
-// runs: at most every 20 s, and only after new pipelines were built. New pipeline keys are appended every 2 s.
+// The game never shuts the device down, so the cache is saved while it runs as well as when the window closes or the
+// game exits (gfx_present.c gfx_window_closed, svc.c ExitProcess, boot.c): at most every XC3_PIPELINE_SAVE seconds
+// (default 300; 0 saves at exit only), and only after new pipelines were built. Each save writes the whole cache, so
+// the old 20 s interval wrote 100 MB and more every 20 s while new areas built pipelines (issue #119). A crash loses
+// the pipelines built since the last save; pipeline-keys.bin, appended every 2 s, still names them, so the next start
+// builds them ahead again.
 static void autosave_once(void) {
     static uint64_t last_n, last_ms, last_keys;
+    static int64_t every_ms = -1;
     if (!P.ready) return;
     uint64_t now = plat_now_ms();
     if (*(volatile uint32_t *)&K.pend_n && now - last_keys >= 2000) last_keys = now, keys_flush();
     gfx_shader_record_flush(0);
-    if (now - last_ms < 20000) return;
+    if (every_ms < 0) {
+        const char *e = cfg_get("XC3_PIPELINE_SAVE");
+        char *end = NULL;
+        long v = e && *e ? strtol(e, &end, 10) : 300;
+        if (e && *e && (*end || v < 0)) v = 300;
+        every_ms = (int64_t)(v > 86400 ? 86400 : v) * 1000;
+        if (!last_ms) last_ms = now;   // the first save comes one interval after the start, not at once
+    }
+    if (!every_ms || now - last_ms < (uint64_t)every_ms) return;
     VkPipeStats s;
     vk_pipeline_stats(&s);
     if (s.graphics + s.compute == last_n) return;
