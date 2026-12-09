@@ -2266,6 +2266,7 @@ static struct {
     VkTupImage done;   // scaled scene: our upscaler's result at the frame size, for after the game's copy
     VkTupImage fix;    // scaled scene: the image still to be brought into the frame (tup_fixup)
     VkImage copy_dst;  // scaled scene: the target of the game's copy, never the frame
+    int delivered;     // 1 once a direct scene_widen copy delivered TU.done into the frame this frame
 } TU;
 
 static int tup_image(const VkExec *ex, int slot, VkTupImage *o) {
@@ -2291,12 +2292,52 @@ static int ubo_peek(const VkExec *ex, int st, int slot, uint64_t off, void *out,
     return 1;
 }
 
+// Fragment shader 3444fa67f4a6dd2e is the game's plain 1-sample passthrough copy (also used on scene_widen and for
+// the menu's 320x180 shrink). Richer composites such as 75ce7f12a9b636c5 (5 samples, ~80 ALU ops) are excluded so
+// sharpening, fades, grading or blending stay intact.
+static int tup_plain_resample(const GfxShader *fs) {
+    return fs && gfx_shader_spirv_fnv(fs) == 0x3444fa67f4a6dd2eull;
+}
+
+static int tup_samples_image(const VkExec *ex, VkImage img) {
+    for (int s = 0; s < 4; s++) {
+        VkTupImage im;
+        if (tup_image(ex, s, &im) && im.image == img) return 1;
+    }
+    return 0;
+}
+
 // 1: the draw is one of the reconstruction's and is skipped. The first captures colour (texture slot 0), motion (2),
 // depth (3) and, from its block c4, the jitter phase ([2].z); the last records the upscaler into its target instead.
 static int tup_draw(VkExec *ex, const GfxShader *fs) {
     int role = vk_tup_role(fs);
+    // In real-time event scenes and the prologue battle (issue #69), XC3 composites the 2x reconstruction target
+    // directly into the frame-size target through a scene-size viewport (widen_now == 1). When that draw is a known
+    // unblended plain resample (3444fa67f4a6dd2e or VK_TUP_COPY) sampling the reconstruction target, replace it with a
+    // direct 1:1 copy of TU.done so the upscaler's frame-size result reaches the frame without a 2x round-trip.
+    if ((role == VK_TUP_COPY || (!role && tup_plain_resample(fs))) && TU.done.image && res_scene_on() && widen_now &&
+        !(ex->pipe.color.blend_en & 1)) {
+        const VkExecTarget *t = &ex->color[0];
+        if (t->image && t->img && t->img->width == TU.done.w && t->img->height == TU.done.h &&
+            t->img->format == TU.done.format && TU.f.game_out.image && tup_samples_image(ex, TU.f.game_out.image)) {
+            VkTupImage dst = {t->image, t->img->format, VK_IMAGE_ASPECT_COLOR_BIT, t->img->width, t->img->height};
+            if (ex->in_pass) vk_exec_pass_end(ex);
+            vk_tup_copy(ex->cb, &TU.done, &dst);
+            TU.done.image = VK_NULL_HANDLE;
+            TU.delivered = 1;
+            widen_now = widen_prev = 0;
+            ex->recorded++;
+            ex->dirty |= VK_EXEC_DIRTY_VIEWPORT | VK_EXEC_DIRTY_SCISSOR;
+            static int direct_logged;
+            if (!direct_logged++)
+                rt_log("vk: temporal upscale: direct 1:1 copy into %ux%u frame (replaced scene_widen resample %016llx)",
+                       dst.w, dst.h, (unsigned long long)gfx_shader_spirv_fnv(fs));
+            return 1;
+        }
+    }
     if (!role) return 0;
     if (role == VK_TUP_COPY) {   // the scene-size copy on the scaled path, or our result, goes into the frame next
+        if (TU.delivered) return 0;
         const VkExecTarget *t = &ex->color[0];
         static int n;
         if (t->img && cfg_get("XC3_TUP_DEBUG") && n++ < 20)
@@ -2313,6 +2354,7 @@ static int tup_draw(VkExec *ex, const GfxShader *fs) {
     }
     if (role == VK_TUP_FIRST) {
         TU.captured = 0;
+        TU.delivered = 0;
         if (TU.fix.image) {   // the last frame's result found no target of the frame's size and format (tup_fixup)
             static unsigned missed;
             if (!missed++ || missed % 600 == 0)
@@ -2467,6 +2509,8 @@ static void tup_fixup_sampled(VkExec *ex, const GfxShader *fs) {
 // submission in queue order and before the present's blit (vk_backend.c present_image flushes the upload batch). Each
 // present also notes its image for tup_presented.
 void vk_exec_tup_present(VkImage img, VkFormat fmt, uint32_t w, uint32_t h) {
+    TU.done.image = VK_NULL_HANDLE;
+    TU.delivered = 0;
     if (img && (TP.img[0] != img || TP.w != w || TP.h != h || TP.fmt != fmt)) {
         if (TP.w != w || TP.h != h || TP.fmt != fmt) memset(&TP, 0, sizeof TP);
         int k = 0;
